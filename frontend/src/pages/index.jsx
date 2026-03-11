@@ -30,9 +30,18 @@ import {
   getIntelligence,
   getProductsCatalog,
   getStores,
+  getRoute,
   searchProducts,
   getLocationSuggestions,
 } from "../utils/api";
+import { formatDistanceMeters, formatEtaMinutes } from "../utils/ui";
+import {
+  computeBearing,
+  distanceToRouteMeters,
+  formatStepInstruction,
+  getStepLocation,
+  haversineDistanceMeters,
+} from "../utils/navigation";
 
 const ParticleBackground = dynamic(() => import("../components/ParticleBackground"), { ssr: false });
 const LocationMap = dynamic(() => import("../components/LocationMap"), {
@@ -41,6 +50,18 @@ const LocationMap = dynamic(() => import("../components/LocationMap"), {
 });
 
 const DEFAULT_LOCATION = { lat: 33.6844, lon: 73.0479 };
+const DEFAULT_NAV_STATE = {
+  active: false,
+  stepIndex: 0,
+  instruction: "",
+  distanceM: 0,
+  arrived: false,
+  heading: null,
+};
+const NAV_STEP_THRESHOLD_M = 25;
+const NAV_ARRIVE_THRESHOLD_M = 35;
+const NAV_OFF_ROUTE_THRESHOLD_M = 120;
+const NAV_RECALC_COOLDOWN_MS = 15000;
 const NAV_ITEMS = [
   { id: "optimizer", label: "Optimizer" },
   { id: "insights", label: "AI Insights" },
@@ -92,12 +113,44 @@ function formatDuration(value) {
   return `${total}m`;
 }
 
+function getCurrentPosition(options = {}) {
+  return new Promise((resolve, reject) => {
+    if (!navigator?.geolocation) {
+      reject(new Error("Geolocation is not supported on this device."));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(resolve, reject, options);
+  });
+}
+
+function normalizeStoreTarget(target) {
+  if (!target) return null;
+  const lat = Number(target.lat);
+  const lon = Number(target.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return {
+    lat,
+    lon,
+    name: target.branch_name || target.store || target.name || "Selected Store",
+    city: target.city || "",
+    type: target.type || "",
+    raw: target,
+  };
+}
+
+function handleActivateKey(event, onActivate) {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    onActivate();
+  }
+}
+
 function buildChatMessage(chat) {
   if (!chat) {
     return "I could not generate a response yet. Try asking about price, availability, or alternatives.";
   }
   if (chat.error) {
-    return `**Error:** ${chat.error}`;
+    return `Sorry, I ran into an error: ${chat.error}`;
   }
 
   const normalizeChatText = (value) => (
@@ -113,15 +166,15 @@ function buildChatMessage(chat) {
 
   const parts = [];
   if (chat.no_match) {
-    parts.push("No exact match — showing the closest options.");
+    parts.push("I couldn't find an exact match, so I'm showing the closest options.");
   }
 
   const reason = normalizeChatText(chat.reason || chat.reasoning);
   const recommended = normalizeChatText(chat.recommended_product);
   const summary = normalizeChatText(chat.summary);
-  if (recommended) parts.push(`**Top pick:** ${recommended}.`);
+  if (recommended) parts.push(`The best option right now is ${recommended}.`);
   if (reason) {
-    parts.push(`**Why:** ${reason}`);
+    parts.push(reason);
   } else if (summary) {
     parts.push(summary);
   }
@@ -130,14 +183,14 @@ function buildChatMessage(chat) {
     ? chat.alternatives.filter(Boolean).slice(0, 3)
     : [];
   if (alternatives.length) {
-    parts.push(`**Other options:** ${alternatives.join("; ")}.`);
+    parts.push(`Other close options include: ${alternatives.join("; ")}.`);
   }
 
   const suggestions = Array.isArray(chat.suggestions)
     ? chat.suggestions.filter(Boolean).slice(0, 4)
     : [];
-  if (suggestions.length) {
-    parts.push(`**Try:** ${suggestions.map((item) => `"${item}"`).join(", ")}.`);
+  if (chat.no_match && suggestions.length) {
+    parts.push(`If you want to refine, try: ${suggestions.map((item) => `"${item}"`).join(", ")}.`);
   }
 
   if (!parts.length) {
@@ -182,9 +235,9 @@ function toRichHtml(value) {
   let inList = false;
 
   lines.forEach(line => {
-    if (/^\s*[-\*•]\s+/.test(line)) {
+    if (/^\s*[-\*-]\s+/.test(line)) {
       if (!inList) { html += '<ul>'; inList = true; }
-      html += `<li>${line.replace(/^\s*[-\*•]\s+/, '')}</li>`;
+      html += `<li>${line.replace(/^\s*[-\*-]\s+/, '')}</li>`;
     } else {
       if (inList) { html += '</ul>'; inList = false; }
       if (line.trim() === '') {
@@ -224,6 +277,140 @@ function buildStoreAbout(store) {
     parts.push(`Address: ${store.address}.`);
   }
   return parts.join(" ");
+}
+
+function RoutePanel({
+  selectedStore,
+  routeState,
+  navState,
+  onNavigate,
+  onStart,
+  onStop,
+  onOpenExternal,
+}) {
+  const route = routeState?.data;
+  const steps = Array.isArray(route?.steps)
+    ? route.steps.map((step) => ({
+        ...step,
+        instruction: formatStepInstruction(step),
+        distanceLabel: formatDistanceMeters(Number(step?.distance || 0)),
+      }))
+    : [];
+  const activeIndex = Number.isFinite(navState?.stepIndex) ? navState.stepIndex : 0;
+  const activeStep = steps[activeIndex] || null;
+  const nextDistance = formatDistanceMeters(Number(navState?.distanceM || 0));
+  const showDistance = Boolean(navState?.active && nextDistance);
+
+  return (
+    <section className="glass-card rounded-2xl border border-white/10 p-4">
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h3 className="text-lg font-bold text-white">Navigation</h3>
+          {selectedStore ? (
+            <p className="text-xs text-slate-300">
+              Destination: {selectedStore.name}
+              {selectedStore.city ? `, ${selectedStore.city}` : ""}
+            </p>
+          ) : (
+            <p className="text-xs text-slate-400">Select a store to start navigation.</p>
+          )}
+        </div>
+        {route?.provider && (
+          <span className="rounded-full border border-white/15 bg-white/5 px-2.5 py-1 text-[10px] uppercase tracking-[0.16em] text-slate-300">
+            {route.provider}
+          </span>
+        )}
+      </div>
+
+      {routeState?.loading && (
+        <p className="mt-2 text-xs text-slate-300">Calculating the best route...</p>
+      )}
+      {routeState?.error && (
+        <p className="mt-2 text-xs text-rose-300">{routeState.error}</p>
+      )}
+
+      {route && (
+        <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-300 sm:grid-cols-4">
+          <div className="rounded-lg border border-white/10 bg-white/5 p-2">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-slate-400">Distance</p>
+            <p className="text-sm text-white">{route.distance_km ? `${route.distance_km} km` : "N/A"}</p>
+          </div>
+          <div className="rounded-lg border border-white/10 bg-white/5 p-2">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-slate-400">ETA</p>
+            <p className="text-sm text-white">{formatEtaMinutes(route.duration_min)}</p>
+          </div>
+          <div className="rounded-lg border border-white/10 bg-white/5 p-2 sm:col-span-2">
+            <p className="text-[10px] uppercase tracking-[0.14em] text-slate-400">Next Step</p>
+            <p className="text-sm text-white">
+              {navState?.arrived ? "Arrived at destination." : activeStep?.instruction || "Continue"}
+              {!navState?.arrived && showDistance ? ` in ${nextDistance}` : ""}
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-3 flex flex-wrap gap-2">
+        {!route && selectedStore && (
+          <button
+            type="button"
+            onClick={() => onNavigate?.(selectedStore)}
+            disabled={routeState?.loading}
+            className="rounded-lg border border-cyan-300/40 bg-cyan-400/10 px-3 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/20"
+          >
+            Navigate
+          </button>
+        )}
+        {route && !navState?.active && (
+          <button
+            type="button"
+            onClick={onStart}
+            disabled={routeState?.loading}
+            className="rounded-lg border border-cyan-300/40 bg-cyan-400/10 px-3 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/20"
+          >
+            Start navigation
+          </button>
+        )}
+        {route && navState?.active && (
+          <button
+            type="button"
+            onClick={onStop}
+            className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-white hover:bg-white/10"
+          >
+            Stop navigation
+          </button>
+        )}
+        {route && onOpenExternal && (
+          <button
+            type="button"
+            onClick={onOpenExternal}
+            className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-white hover:bg-white/10"
+          >
+            Open in Maps
+          </button>
+        )}
+      </div>
+
+      {route && steps.length > 0 && (
+        <div className="mt-4 max-h-56 space-y-2 overflow-auto pr-1">
+          {steps.map((step, idx) => (
+            <div
+              key={`step-${idx}`}
+              className={`rounded-lg border p-2 text-xs ${
+                idx === activeIndex
+                  ? "border-cyan-300/50 bg-cyan-400/10 text-cyan-50"
+                  : "border-white/10 bg-white/5 text-slate-200"
+              }`}
+            >
+              <p className="text-sm text-white">{step.instruction || "Continue"}</p>
+              {step.distanceLabel && (
+                <p className="text-[11px] text-slate-400">Continue for {step.distanceLabel}</p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
 }
 
 function RecCard({ title, item, color }) {
@@ -325,6 +512,10 @@ export default function Home() {
   const [minRating, setMinRating] = useState("0");
   const [storeTypeFilter, setStoreTypeFilter] = useState("all");
   const [mapFocus, setMapFocus] = useState(null);
+  const [routeState, setRouteState] = useState({ loading: false, data: null, error: "" });
+  const [navState, setNavState] = useState(DEFAULT_NAV_STATE);
+  const [userLocation, setUserLocation] = useState(null);
+  const [selectedStore, setSelectedStore] = useState(null);
   const closeDetail = useCallback(() => {
     setCatalogDetail(null);
     setStoreDetail(null);
@@ -354,6 +545,12 @@ export default function Home() {
   const searchAnchorRef = useRef(null);
   const chatScrollRef = useRef(null);
   const locationInputRef = useRef(null);
+  const watchIdRef = useRef(null);
+  const lastRecalcRef = useRef(0);
+  const lastPositionRef = useRef(null);
+  const routeRef = useRef(null);
+  const navStateRef = useRef(navState);
+  const selectedStoreRef = useRef(null);
 
   const recommendation = intelligence?.recommendation || {};
   const rankedProducts = useMemo(() => {
@@ -417,6 +614,17 @@ export default function Home() {
     return stores.items.filter((row) => String(row.type || "").toLowerCase() === storeTypeFilter);
   }, [storeTypeFilter, stores.items]);
 
+  const focusLat = Number.isFinite(Number(mapFocus?.lat))
+    ? Number(mapFocus.lat)
+    : Number.isFinite(Number(selectedStore?.lat))
+      ? Number(selectedStore.lat)
+      : null;
+  const focusLon = Number.isFinite(Number(mapFocus?.lon))
+    ? Number(mapFocus.lon)
+    : Number.isFinite(Number(selectedStore?.lon))
+      ? Number(selectedStore.lon)
+      : null;
+
   const mapBranches = useMemo(() => {
     if (activeView === "map" && stores.items.length > 0) {
       return stores.items
@@ -428,10 +636,24 @@ export default function Home() {
           lon: Number(row.lon),
           product_price: 0,
           distance_km: 0,
+          isFocus:
+            focusLat !== null &&
+            focusLon !== null &&
+            Math.abs(Number(row.lat) - focusLat) < 0.0001 &&
+            Math.abs(Number(row.lon) - focusLon) < 0.0001,
         }));
     }
-    return (recommendation?.all_options || []).slice(0, 12);
-  }, [activeView, stores.items, recommendation]);
+    return (recommendation?.all_options || [])
+      .slice(0, 12)
+      .map((row) => ({
+        ...row,
+        isFocus:
+          focusLat !== null &&
+          focusLon !== null &&
+          Math.abs(Number(row.lat) - focusLat) < 0.0001 &&
+          Math.abs(Number(row.lon) - focusLon) < 0.0001,
+      }));
+  }, [activeView, stores.items, recommendation, focusLat, focusLon]);
   const activeDetail = catalogDetail
     ? { type: "catalog", item: catalogDetail }
     : storeDetail
@@ -444,17 +666,251 @@ export default function Home() {
     : String(detailItem?.name || "Store");
   const detailSubtitle = detailType === "catalog"
     ? String(detailItem?.source_store || detailItem?.store || "Unknown store")
-    : [detailItem?.city, detailItem?.type].filter(Boolean).join(" • ");
+    : [detailItem?.city, detailItem?.type].filter(Boolean).join(" - ");
+
+
+  const resetNavigation = useCallback(() => {
+    setRouteState({ loading: false, data: null, error: "" });
+    setNavState(DEFAULT_NAV_STATE);
+  }, []);
+
+  const selectStoreForNavigation = useCallback(
+    (target, { resetRoute = true } = {}) => {
+      const normalized = normalizeStoreTarget(target);
+      if (!normalized) return null;
+      setSelectedStore(normalized);
+      setMapFocus({
+        lat: normalized.lat,
+        lon: normalized.lon,
+        branch_name: normalized.name,
+      });
+      if (resetRoute) {
+        if (watchIdRef.current !== null && navigator?.geolocation) {
+          navigator.geolocation.clearWatch(watchIdRef.current);
+          watchIdRef.current = null;
+        }
+        resetNavigation();
+      }
+      return normalized;
+    },
+    [resetNavigation],
+  );
 
   function handleShowMap(target) {
-    if (!target || !Number.isFinite(Number(target.lat)) || !Number.isFinite(Number(target.lon))) return;
-    setMapFocus({
-      lat: Number(target.lat),
-      lon: Number(target.lon),
-      branch_name: target.store || target.branch_name || target.name || "Selected Store",
-    });
+    const selected = selectStoreForNavigation(target);
+    if (!selected) return;
     setActiveView("map");
   }
+
+
+  const handleNavigate = useCallback(
+    async (target) => {
+      const selected = selectStoreForNavigation(target);
+      if (!selected) return;
+      setActiveView("map");
+      setNavState(DEFAULT_NAV_STATE);
+      setRouteState({ loading: true, data: null, error: "" });
+      if (watchIdRef.current !== null && navigator?.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+
+      try {
+        let user = null;
+        if (window.isSecureContext && navigator?.geolocation) {
+          try {
+            const position = await getCurrentPosition({ enableHighAccuracy: true, timeout: 15000 });
+            user = { lat: position.coords.latitude, lon: position.coords.longitude };
+          } catch (geoError) {
+            const fallbackLat = Number(location?.lat);
+            const fallbackLon = Number(location?.lon);
+            if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
+              user = { lat: fallbackLat, lon: fallbackLon };
+            } else {
+              const msg = geoError?.message || "Location access failed. Enable location or set a manual location.";
+              throw new Error(msg);
+            }
+          }
+        } else {
+          const fallbackLat = Number(location?.lat);
+          const fallbackLon = Number(location?.lon);
+          if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
+            user = { lat: fallbackLat, lon: fallbackLon };
+          } else {
+            throw new Error("Location access requires HTTPS or a manual location.");
+          }
+        }
+
+        setUserLocation(user);
+        const route = await getRoute({
+          start_lat: user.lat,
+          start_lon: user.lon,
+          end_lat: selected.lat,
+          end_lon: selected.lon,
+        });
+        setRouteState({ loading: false, data: route, error: "" });
+        const steps = route?.steps || [];
+        const firstStep = steps[0];
+        setNavState({
+          ...DEFAULT_NAV_STATE,
+          instruction: formatStepInstruction(firstStep),
+          distanceM: Number(firstStep?.distance || 0),
+        });
+      } catch (err) {
+        setRouteState({
+          loading: false,
+          data: null,
+          error: err?.message || "Failed to load route.",
+        });
+      }
+    },
+    [selectStoreForNavigation, location],
+  );
+
+  const recalculateRoute = useCallback(async (currentLocation) => {
+    const destination = selectedStoreRef.current;
+    if (!destination || !currentLocation) return;
+    setRouteState((prev) => ({ ...prev, loading: true, error: "" }));
+    try {
+      const route = await getRoute({
+        start_lat: currentLocation.lat,
+        start_lon: currentLocation.lon,
+        end_lat: destination.lat,
+        end_lon: destination.lon,
+      });
+      setRouteState({ loading: false, data: route, error: "" });
+      const steps = route?.steps || [];
+      const firstStep = steps[0];
+      setNavState((prev) => ({
+        ...prev,
+        stepIndex: 0,
+        instruction: formatStepInstruction(firstStep),
+        distanceM: Number(firstStep?.distance || 0),
+        arrived: false,
+      }));
+    } catch (err) {
+      setRouteState((prev) => ({
+        ...prev,
+        loading: false,
+        error: err?.message || "Route recalculation failed.",
+      }));
+    }
+  }, []);
+
+  const handleNavPosition = useCallback(
+    (position) => {
+      const user = { lat: position.coords.latitude, lon: position.coords.longitude };
+      setUserLocation(user);
+
+      const heading = Number.isFinite(position.coords.heading)
+        ? position.coords.heading
+        : computeBearing(lastPositionRef.current, user);
+      lastPositionRef.current = user;
+
+      const route = routeRef.current;
+      if (!route) return;
+      const steps = route.steps || [];
+      if (!steps.length) return;
+
+      let stepIndex = Number.isFinite(navStateRef.current?.stepIndex)
+        ? navStateRef.current.stepIndex
+        : 0;
+      stepIndex = Math.min(stepIndex, steps.length - 1);
+
+      let step = steps[stepIndex];
+      let stepLocation = getStepLocation(step);
+      let distanceM = stepLocation
+        ? haversineDistanceMeters(user, stepLocation)
+        : Number(step?.distance || 0);
+
+      if (distanceM <= NAV_STEP_THRESHOLD_M && stepIndex < steps.length - 1) {
+        stepIndex += 1;
+        step = steps[stepIndex];
+        stepLocation = getStepLocation(step);
+        distanceM = stepLocation
+          ? haversineDistanceMeters(user, stepLocation)
+          : Number(step?.distance || 0);
+      }
+
+      const destination = selectedStoreRef.current;
+      const arrived = destination
+        ? haversineDistanceMeters(user, destination) <= NAV_ARRIVE_THRESHOLD_M
+        : false;
+
+      setNavState((prev) => ({
+        ...prev,
+        active: true,
+        stepIndex,
+        instruction: formatStepInstruction(step),
+        distanceM,
+        arrived,
+        heading: Number.isFinite(heading) ? heading : prev.heading,
+      }));
+
+      const routeCoords = route.geometry?.coordinates || [];
+      const distanceToRoute = distanceToRouteMeters(user, routeCoords);
+      if (Number.isFinite(distanceToRoute) && distanceToRoute > NAV_OFF_ROUTE_THRESHOLD_M) {
+        const now = Date.now();
+        if (now - lastRecalcRef.current > NAV_RECALC_COOLDOWN_MS) {
+          lastRecalcRef.current = now;
+          recalculateRoute(user);
+        }
+      }
+    },
+    [recalculateRoute],
+  );
+
+  const startNavigation = useCallback(() => {
+    if (!navigator?.geolocation) {
+      setRouteState((prev) => ({ ...prev, error: "Geolocation is not supported on this device." }));
+      return;
+    }
+    if (!window.isSecureContext) {
+      setRouteState((prev) => ({ ...prev, error: "Location access requires HTTPS or localhost." }));
+      return;
+    }
+    if (!routeRef.current) {
+      setRouteState((prev) => ({ ...prev, error: "Calculate a route first." }));
+      return;
+    }
+    if (watchIdRef.current !== null) return;
+
+    setNavState((prev) => ({ ...prev, active: true, arrived: false }));
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      handleNavPosition,
+      (error) => {
+        setRouteState((prev) => ({
+          ...prev,
+          error: error?.message || "Location tracking failed.",
+        }));
+      },
+      { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 },
+    );
+  }, [handleNavPosition]);
+
+  const stopNavigation = useCallback(() => {
+    if (watchIdRef.current !== null && navigator?.geolocation) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    lastPositionRef.current = null;
+    setNavState((prev) => ({ ...prev, active: false, arrived: false, heading: null }));
+  }, []);
+
+  const openExternalNavigation = useCallback(() => {
+    const destination = selectedStoreRef.current;
+    if (!destination) return;
+    const hasOrigin =
+      userLocation &&
+      Number.isFinite(Number(userLocation.lat)) &&
+      Number.isFinite(Number(userLocation.lon));
+    const origin = hasOrigin ? `${userLocation.lat},${userLocation.lon}` : "";
+    const dest = `${destination.lat},${destination.lon}`;
+    const url = origin
+      ? `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${dest}&travelmode=driving`
+      : `https://www.google.com/maps/search/?api=1&query=${dest}`;
+    window.open(url, "_blank", "noopener");
+  }, [userLocation]);
 
   useEffect(() => {
     setLocationDraft({
@@ -468,6 +924,26 @@ export default function Home() {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
     }
   }, [chatHistory, chatBusy]);
+
+  useEffect(() => {
+    routeRef.current = routeState.data;
+  }, [routeState.data]);
+
+  useEffect(() => {
+    navStateRef.current = navState;
+  }, [navState]);
+
+  useEffect(() => {
+    selectedStoreRef.current = selectedStore;
+  }, [selectedStore]);
+
+  useEffect(() => {
+    return () => {
+      if (watchIdRef.current !== null && navigator?.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeDetail) return;
@@ -734,9 +1210,10 @@ export default function Home() {
     setChatBusy(true);
     try {
       const context = buildRecommendationContext(recommendation, chatResult);
-      const fullQuery = context ? `${text}\nContext: Recommended product is ${context}.` : text;
       const payload = {
-        query: fullQuery,
+        message: text,
+        context: context ? `Recommended product is ${context}.` : "",
+        history: chatHistory.slice(-6),
         user_lat: location.lat,
         user_lon: location.lon,
         priority,
@@ -1115,14 +1592,103 @@ export default function Home() {
                 </div>
               </div>
               {stores.error && <div className="rounded-xl border border-rose-300/30 bg-rose-400/10 px-3 py-2 text-sm text-rose-200">{stores.error}</div>}
-              {stores.loading ? <div className="grid grid-cols-1 gap-3 md:grid-cols-2">{[1, 2, 3, 4].map((i) => <div key={i} className="skeleton h-32 w-full rounded-2xl" />)}</div> : <div className="grid grid-cols-1 gap-3 md:grid-cols-2">{filteredStores.map((row, i) => <button key={`${row.id || row.name}-${i}`} type="button" onClick={() => openStoreDetail(row)} className="glass-card rounded-2xl border border-white/10 p-4 text-left transition hover:border-cyan-300/40 hover:bg-white/5"><div className="flex items-start justify-between gap-2"><div><h3 className="text-base font-bold text-white">{row.name}</h3><p className="text-xs text-slate-300">{row.city}</p></div><span className={`rounded-full px-2.5 py-1 text-[11px] uppercase tracking-[0.1em] ${String(row.type).toLowerCase() === "online" ? "bg-emerald-400/15 text-emerald-200" : "bg-indigo-400/15 text-indigo-200"}`}>{row.type}</span></div><p className="mt-2 text-xs text-slate-400">{row.address || "Address unavailable"}</p><div className="mt-2 flex items-center gap-3 text-xs text-slate-300"><span className="inline-flex items-center gap-1"><Store className="h-3.5 w-3.5 text-cyan-300" />{row.url ? "Website available" : "No website"}</span><span className="inline-flex items-center gap-1"><MapPin className="h-3.5 w-3.5 text-cyan-300" />{num(row.lat, 0).toFixed(3)}, {num(row.lon, 0).toFixed(3)}</span></div></button>)}</div>}
+              {stores.loading ? (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {[1, 2, 3, 4].map((i) => (
+                    <div key={i} className="skeleton h-32 w-full rounded-2xl" />
+                  ))}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {filteredStores.map((row, i) => {
+                    const isPhysical = String(row.type || "").toLowerCase() === "physical";
+                    const hasCoords = Number.isFinite(Number(row.lat)) && Number.isFinite(Number(row.lon));
+                    return (
+                      <div
+                        key={`${row.id || row.name}-${i}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openStoreDetail(row)}
+                        onKeyDown={(event) => handleActivateKey(event, () => openStoreDetail(row))}
+                        className="glass-card rounded-2xl border border-white/10 p-4 text-left transition hover:border-cyan-300/40 hover:bg-white/5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h3 className="text-base font-bold text-white">{row.name}</h3>
+                            <p className="text-xs text-slate-300">{row.city}</p>
+                          </div>
+                          <span
+                            className={`rounded-full px-2.5 py-1 text-[11px] uppercase tracking-[0.1em] ${String(row.type).toLowerCase() === "online" ? "bg-emerald-400/15 text-emerald-200" : "bg-indigo-400/15 text-indigo-200"}`}
+                          >
+                            {row.type}
+                          </span>
+                        </div>
+                        <p className="mt-2 text-xs text-slate-400">{row.address || "Address unavailable"}</p>
+                        <div className="mt-2 flex items-center gap-3 text-xs text-slate-300">
+                          <span className="inline-flex items-center gap-1">
+                            <Store className="h-3.5 w-3.5 text-cyan-300" />
+                            {row.url ? "Website available" : "No website"}
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <MapPin className="h-3.5 w-3.5 text-cyan-300" />
+                            {num(row.lat, 0).toFixed(3)}, {num(row.lon, 0).toFixed(3)}
+                          </span>
+                        </div>
+                        {isPhysical && hasCoords && (
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                handleShowMap(row);
+                              }}
+                              className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-white hover:bg-white/10"
+                            >
+                              Show on map
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                handleNavigate(row);
+                              }}
+                              className="rounded-lg border border-cyan-300/40 bg-cyan-400/10 px-3 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/20"
+                            >
+                              Navigate
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 
           {activeView === "map" && (
             <section className="reveal-block space-y-4">
               <div className="flex items-center justify-between"><h2 className="text-2xl font-bold text-white">Interactive Store Map</h2>{stores.loading ? <span className="inline-flex items-center gap-2 text-sm text-slate-300"><Loader2 className="h-4 w-4 animate-spin" />Loading stores</span> : <span className="text-sm text-slate-400">{mapBranches.length} mapped locations</span>}</div>
-              <LocationMap branches={mapBranches} focus={mapFocus} />
+              <LocationMap
+                branches={mapBranches}
+                focus={mapFocus}
+                route={routeState.data}
+                userLocation={userLocation}
+                navState={navState}
+                onSelectStore={(store) => {
+                  selectStoreForNavigation(store);
+                  setActiveView("map");
+                }}
+              />
+              <RoutePanel
+                selectedStore={selectedStore}
+                routeState={routeState}
+                navState={navState}
+                onNavigate={handleNavigate}
+                onStart={startNavigation}
+                onStop={stopNavigation}
+                onOpenExternal={openExternalNavigation}
+              />
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                 <div className="rounded-xl border border-white/10 bg-white/5 p-3 text-sm text-slate-200">Ranking factors: price, distance, fuel cost, travel time, store reliability.</div>
                 <div className="rounded-xl border border-white/10 bg-white/5 p-3 text-sm text-slate-200 inline-flex items-center gap-2"><Fuel className="h-4 w-4 text-amber-300" />Fuel is included in total cost; travel time is shown separately.</div>
@@ -1230,17 +1796,31 @@ export default function Home() {
                             Visit website
                           </a>
                         )}
-                        {String(detailItem.type || "").toLowerCase() === "physical" && Number.isFinite(Number(detailItem.lat)) && Number.isFinite(Number(detailItem.lon)) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleShowMap(detailItem);
-                              closeDetail();
-                            }}
-                            className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-white hover:bg-white/10"
-                          >
-                            Show on map
-                          </button>
+                        {String(detailItem.type || "").toLowerCase() === "physical" &&
+                          Number.isFinite(Number(detailItem.lat)) &&
+                          Number.isFinite(Number(detailItem.lon)) && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleShowMap(detailItem);
+                                  closeDetail();
+                                }}
+                                className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-white hover:bg-white/10"
+                              >
+                                Show on map
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleNavigate(detailItem);
+                                  closeDetail();
+                                }}
+                                className="rounded-lg border border-cyan-300/40 bg-cyan-400/10 px-3 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/20"
+                              >
+                                Navigate
+                              </button>
+                            </>
                         )}
                       </div>
                     </div>

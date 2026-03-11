@@ -2,11 +2,21 @@
 Books scraper — https://books.toscrape.com
 A legitimate scraping-practice website.
 """
-import time
 import re
-import requests
 from bs4 import BeautifulSoup
 from config import REQUEST_TIMEOUT, REQUEST_DELAY
+from scraper.http_client import HttpClient, HttpClientConfig
+from utils.logger import get_logger
+
+logger = get_logger("scrapers.books")
+
+_CLIENT = HttpClient(
+    config=HttpClientConfig(
+        timeout=REQUEST_TIMEOUT,
+        min_delay=max(2.0, float(REQUEST_DELAY)),
+        max_delay=max(5.0, float(REQUEST_DELAY)),
+    )
+)
 
 BASE_URL = "http://books.toscrape.com/catalogue/page-{}.html"
 
@@ -25,8 +35,7 @@ def fetch_books(max_pages: int = 2) -> list[dict]:
     for page in range(1, max_pages + 1):
         url = BASE_URL.format(page)
         try:
-            r = requests.get(url, timeout=REQUEST_TIMEOUT,
-                             headers={"User-Agent": "Mozilla/5.0"})
+            r = _CLIENT.get(url, headers={"User-Agent": "Mozilla/5.0"})
             r.raise_for_status()
             soup = BeautifulSoup(r.text, "html.parser")
             items = soup.find_all("article", class_="product_pod")
@@ -59,10 +68,8 @@ def fetch_books(max_pages: int = 2) -> list[dict]:
                     "source_url": "http://books.toscrape.com",
                 })
 
-            time.sleep(REQUEST_DELAY)
-
         except Exception as exc:
-            print(f"[books_scraper] Page {page} error: {exc}")
+            logger.warning("Page %s error: %s", page, exc)
             continue
 
     return products

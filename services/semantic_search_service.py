@@ -35,6 +35,7 @@ _SYSTEM_PROMPT = (
     "electronics marketplace.\\n"
     "Return ONLY valid JSON with exactly these keys:\\n"
     "- category: string or null\\n"
+    "- brand: string or null (preferred brand if stated)\\n"
     "- budget: integer or null (PKR maximum budget)\\n"
     "- use_case: string or null\\n"
     "Rules:\\n"
@@ -95,6 +96,23 @@ _USE_CASE_HINTS = {
     "office": {"office", "business", "productivity"},
     "study": {"study", "student", "school", "college"},
     "camera": {"camera", "photography", "video", "vlog"},
+}
+_BRAND_HINTS = {
+    "infinix": {"infinix"},
+    "samsung": {"samsung"},
+    "vivo": {"vivo"},
+    "realme": {"realme"},
+    "redmi": {"redmi", "redme"},
+    "xiaomi": {"xiaomi", "mi"},
+    "oppo": {"oppo"},
+    "tecno": {"tecno"},
+    "itel": {"itel"},
+    "nokia": {"nokia"},
+    "oneplus": {"oneplus", "one plus"},
+    "apple": {"apple", "iphone", "ipad"},
+    "google": {"google", "pixel"},
+    "honor": {"honor"},
+    "qmobile": {"qmobile", "q mobile"},
 }
 _QUERY_STOPWORDS = {
     "cheap",
@@ -186,10 +204,19 @@ def _heuristic_parse(query: str) -> dict | None:
                 break
 
     use_case = _best_label(token_set, _USE_CASE_HINTS)
+    brand = None
+    for token in tokens:
+        for brand_label, words in _BRAND_HINTS.items():
+            if token in words:
+                brand = brand_label
+                break
+        if brand:
+            break
     budget = _extract_budget_from_query(cleaned)
 
     parsed = {
         "category": category,
+        "brand": brand,
         "budget": budget,
         "use_case": use_case,
     }
@@ -288,6 +315,7 @@ def _coerce_budget(value: object) -> int | None:
 def _normalize_structured_output(payload: dict) -> dict:
     return {
         "category": _coerce_text(payload.get("category")),
+        "brand": _coerce_text(payload.get("brand")),
         "budget": _coerce_budget(payload.get("budget")),
         "use_case": _coerce_text(payload.get("use_case")),
     }

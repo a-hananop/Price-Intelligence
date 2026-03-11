@@ -12,7 +12,10 @@ import os
 import threading
 import time
 
-import requests
+from maps.maptiler import get_maptiler_route
+from maps.routing import get_osrm_route
+from scraper.http_client import HttpClient, HttpClientConfig
+from utils.logger import get_logger
 
 from config import (
     AVG_SPEED_KMH,
@@ -32,6 +35,8 @@ _DISTANCE_CACHE_TTL_SECONDS = int(os.environ.get("DISTANCE_CACHE_TTL_SECONDS", "
 _DISTANCE_CACHE_MAX_ENTRIES = int(os.environ.get("DISTANCE_CACHE_MAX_ENTRIES", "2048"))
 _OSRM_FAILURE_THRESHOLD = int(os.environ.get("OSRM_FAILURE_THRESHOLD", "2"))
 _OSRM_FAILURE_COOLDOWN_SECONDS = float(os.environ.get("OSRM_FAILURE_COOLDOWN_SECONDS", "180"))
+
+logger = get_logger("utils.distance")
 
 _DISTANCE_CACHE: dict[str, tuple[float, dict]] = {}
 _DISTANCE_CACHE_LOCK = threading.Lock()
@@ -182,41 +187,31 @@ def _osrm_distance(
     base_url = (OSRM_BASE_URL or "").strip().rstrip("/")
     if not base_url:
         return None
-
-    url = f"{base_url}/route/v1/driving/{origin_lon},{origin_lat};{dest_lon},{dest_lat}"
-    params = {
-        "overview": "false",
-        "alternatives": "false",
-        "steps": "false",
-    }
-    timeout = (
-        max(0.2, float(OSRM_CONNECT_TIMEOUT_SECONDS)),
-        max(0.3, float(OSRM_READ_TIMEOUT_SECONDS)),
+    client = HttpClient(
+        config=HttpClientConfig(
+            timeout=(
+                max(10.0, float(OSRM_CONNECT_TIMEOUT_SECONDS)),
+                max(25.0, float(OSRM_READ_TIMEOUT_SECONDS)),
+            ),
+            rotate_user_agent=False,
+        )
     )
-
     try:
-        response = requests.get(url, params=params, timeout=timeout)
-        response.raise_for_status()
-        payload = response.json() or {}
-        routes = payload.get("routes") or []
-        if not routes:
-            return None
-
-        first = routes[0] or {}
-        distance_km = float(first.get("distance", 0.0)) / 1000.0
-        duration_min = float(first.get("duration", 0.0)) / 60.0
-        if distance_km <= 0 or duration_min <= 0:
-            return None
-
-        _record_osrm_success()
-        return {
-            "distance_km": round(distance_km, 2),
-            "duration_min": round(duration_min, 1),
-            "via": "osrm",
-        }
+        result = get_osrm_route(
+            base_url,
+            origin_lat,
+            origin_lon,
+            dest_lat,
+            dest_lon,
+            client=client,
+        )
+        if result:
+            _record_osrm_success()
+            return result
+        return None
     except Exception as exc:
         _record_osrm_failure()
-        print(f"[distance] OSRM error: {exc}")
+        logger.error("OSRM error: %s", exc)
         return None
 
 
@@ -231,40 +226,28 @@ def _maptiler_distance(
     profile = (MAPTILER_PROFILE or "driving").strip().lower()
     if not api_key or not base_url:
         return None
-
-    url = f"{base_url}/route/v1/{profile}/{origin_lon},{origin_lat};{dest_lon},{dest_lat}"
-    params = {
-        "overview": "false",
-        "alternatives": "false",
-        "steps": "false",
-        "key": api_key,
-    }
-    timeout = (
-        max(0.2, float(MAPTILER_CONNECT_TIMEOUT_SECONDS)),
-        max(0.3, float(MAPTILER_READ_TIMEOUT_SECONDS)),
+    client = HttpClient(
+        config=HttpClientConfig(
+            timeout=(
+                max(10.0, float(MAPTILER_CONNECT_TIMEOUT_SECONDS)),
+                max(25.0, float(MAPTILER_READ_TIMEOUT_SECONDS)),
+            ),
+            rotate_user_agent=False,
+        )
     )
-
     try:
-        response = requests.get(url, params=params, timeout=timeout)
-        response.raise_for_status()
-        payload = response.json() or {}
-        routes = payload.get("routes") or []
-        if not routes:
-            return None
-
-        first = routes[0] or {}
-        distance_km = float(first.get("distance", 0.0)) / 1000.0
-        duration_min = float(first.get("duration", 0.0)) / 60.0
-        if distance_km <= 0 or duration_min <= 0:
-            return None
-
-        return {
-            "distance_km": round(distance_km, 2),
-            "duration_min": round(duration_min, 1),
-            "via": "maptiler",
-        }
+        return get_maptiler_route(
+            base_url,
+            api_key,
+            profile,
+            origin_lat,
+            origin_lon,
+            dest_lat,
+            dest_lon,
+            client=client,
+        )
     except Exception as exc:
-        print(f"[distance] MapTiler error: {exc}")
+        logger.error("MapTiler error: %s", exc)
         return None
 
 

@@ -1,4 +1,5 @@
 import axios from "axios";
+import { fetchRouteFromMapTiler, fetchRouteFromOsrm } from "./navigation";
 
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000").replace(/\/+$/, "");
 
@@ -136,6 +137,84 @@ export async function getStores() {
     return response.data || { stores: [], total: 0 };
   } catch (error) {
     throw new Error(normalizeError(error, "Failed to load stores"));
+  }
+}
+
+export async function getRoute(payload) {
+  try {
+    const response = await apiClient.post("/api/route", payload);
+    return response.data || {};
+  } catch (error) {
+    const message = normalizeError(error, "Failed to load route");
+    const networkError = error?.code === "ERR_NETWORK" || error?.message === "Network Error";
+    const maptilerKey = process.env.NEXT_PUBLIC_MAPTILER_API_KEY;
+    const profile = process.env.NEXT_PUBLIC_ROUTING_PROFILE || "driving";
+    if (maptilerKey) {
+      try {
+        const startLat = payload?.start_lat ?? payload?.user_lat;
+        const startLon = payload?.start_lon ?? payload?.user_lon;
+        const endLat = payload?.end_lat ?? payload?.store_lat ?? payload?.lat;
+        const endLon = payload?.end_lon ?? payload?.store_lon ?? payload?.lon;
+        const start = { lat: Number(startLat), lon: Number(startLon) };
+        const end = { lat: Number(endLat), lon: Number(endLon) };
+        if (
+          Number.isFinite(start.lat) &&
+          Number.isFinite(start.lon) &&
+          Number.isFinite(end.lat) &&
+          Number.isFinite(end.lon)
+        ) {
+          return await fetchRouteFromMapTiler({
+            start,
+            end,
+            apiKey: maptilerKey,
+            profile,
+          });
+        }
+        throw new Error("Missing coordinates for routing.");
+      } catch (fallbackError) {
+        try {
+          const startLat = payload?.start_lat ?? payload?.user_lat;
+          const startLon = payload?.start_lon ?? payload?.user_lon;
+          const endLat = payload?.end_lat ?? payload?.store_lat ?? payload?.lat;
+          const endLon = payload?.end_lon ?? payload?.store_lon ?? payload?.lon;
+          const start = { lat: Number(startLat), lon: Number(startLon) };
+          const end = { lat: Number(endLat), lon: Number(endLon) };
+          if (
+            Number.isFinite(start.lat) &&
+            Number.isFinite(start.lon) &&
+            Number.isFinite(end.lat) &&
+            Number.isFinite(end.lon)
+          ) {
+            return await fetchRouteFromOsrm({ start, end, profile });
+          }
+        } catch (osrmError) {
+          throw new Error(osrmError?.message || fallbackError?.message || message);
+        }
+        throw new Error(fallbackError?.message || message);
+      }
+    }
+    if (networkError) {
+      try {
+        const startLat = payload?.start_lat ?? payload?.user_lat;
+        const startLon = payload?.start_lon ?? payload?.user_lon;
+        const endLat = payload?.end_lat ?? payload?.store_lat ?? payload?.lat;
+        const endLon = payload?.end_lon ?? payload?.store_lon ?? payload?.lon;
+        const start = { lat: Number(startLat), lon: Number(startLon) };
+        const end = { lat: Number(endLat), lon: Number(endLon) };
+        if (
+          Number.isFinite(start.lat) &&
+          Number.isFinite(start.lon) &&
+          Number.isFinite(end.lat) &&
+          Number.isFinite(end.lon)
+        ) {
+          return await fetchRouteFromOsrm({ start, end, profile });
+        }
+      } catch (osrmError) {
+        throw new Error(osrmError?.message || "Route service unreachable. Start the backend and try again.");
+      }
+      throw new Error("Route service unreachable. Start the backend and try again.");
+    }
+    throw new Error(message);
   }
 }
 

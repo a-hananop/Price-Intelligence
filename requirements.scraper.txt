@@ -1,0 +1,9 @@
+aiohttp==3.10.11
+beautifulsoup4==4.12.3
+lxml==5.2.2
+tldextract==5.1.2
+python-dotenv==1.0.1
+asyncpg==0.29.0
+motor==3.5.1
+playwright==1.46.0
+cloudscraper==1.2.71

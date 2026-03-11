@@ -4,13 +4,15 @@ universal_scraper.py — Unified scraper for 30+ Pakistani electronics stores
 Config-driven approach: each store has scrape selectors.
 Falls back to curated demo data for stores that block scraping.
 """
-import time
 import re
-import requests
+from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup
+from scraper.crawler import SiteConfig, crawl_site
+from scraper.http_client import HttpClient, HttpClientConfig
+from scraper.retry import RetryPolicy
+from utils.logger import get_logger
 from config import (
-    REQUEST_TIMEOUT,
     REQUEST_DELAY,
     SCRAPER_CONNECT_TIMEOUT,
     SCRAPER_MAX_WORKERS,
@@ -26,6 +28,21 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+logger = get_logger("scrapers.universal")
+
+_CLIENT = HttpClient(
+    headers=HEADERS,
+    config=HttpClientConfig(
+        timeout=(
+            max(10.0, float(SCRAPER_CONNECT_TIMEOUT)),
+            max(25.0, float(SCRAPER_READ_TIMEOUT)),
+        ),
+        min_delay=max(2.0, float(REQUEST_DELAY)),
+        max_delay=max(5.0, float(REQUEST_DELAY)),
+    ),
+    retry_policy=RetryPolicy(max_attempts=3),
+)
 
 TARGET_STORES = STORES + (SEED_STORES if SCRAPE_SEED_STORES else [])
 STORE_INDEX = {store["id"]: store for store in TARGET_STORES}
@@ -83,6 +100,47 @@ def _category_match(name: str, category: str) -> bool:
     tokens = set(_normalize_tokens(name))
     keywords = _CATEGORY_KEYWORDS.get(category, set())
     return bool(tokens & keywords)
+
+
+def _candidate_search_urls(store_url: str | None) -> list[str]:
+    if not store_url:
+        return []
+    raw = store_url.strip()
+    if not raw:
+        return []
+
+    parsed = urlparse(raw)
+    bases = []
+    if parsed.scheme and parsed.netloc:
+        bases.append(f"{parsed.scheme}://{parsed.netloc}")
+    bases.append(raw.rstrip("/"))
+
+    seen = set()
+    ordered_bases = []
+    for base in bases:
+        if base and base not in seen:
+            ordered_bases.append(base.rstrip("/"))
+            seen.add(base)
+
+    patterns = [
+        "/search?type=product&q={query}",
+        "/search?q={query}",
+        "/search?query={query}",
+        "/catalogsearch/result/?q={query}",
+        "/index.php/catalogsearch/result/?q={query}",
+        "/?s={query}&post_type=product",
+        "/?s={query}",
+    ]
+
+    urls = []
+    for base in ordered_bases:
+        for pattern in patterns:
+            urls.append(f"{base}{pattern}")
+
+    # As a last resort, try the base URL itself (home/category pages).
+    if ordered_bases:
+        urls.append(ordered_bases[0])
+    return urls
 
 PLATFORM_SELECTORS = {
     "woocommerce": {
@@ -1146,16 +1204,22 @@ def _scrape_store(store_id: str, query: str = "electronics", verbose: bool = Tru
     store_type = store_info["type"]
     products = []
 
+    if not config and store_url:
+        fallback_urls = _candidate_search_urls(store_url)
+        if fallback_urls:
+            config = {"platform": "generic", "search_urls": fallback_urls}
+            selectors = PLATFORM_SELECTORS["generic"]
+            config = {**selectors, **config}
+
     # Attempt real scrape if config exists and store has a URL
     if config and store_url:
         try:
             urls = config.get("search_urls") or [config.get("search_url")]
-            timeout = (max(0.5, float(SCRAPER_CONNECT_TIMEOUT)), max(0.5, float(SCRAPER_READ_TIMEOUT)))
             for search_url in urls:
                 if not search_url:
                     continue
                 url = search_url.format(query=query)
-                resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
+                resp = _CLIENT.get(url, allow_redirects=True)
                 resp.raise_for_status()
 
                 soup = BeautifulSoup(resp.text, "html.parser")
@@ -1199,14 +1263,50 @@ def _scrape_store(store_id: str, query: str = "electronics", verbose: bool = Tru
                 if attempt_products:
                     products = attempt_products
                     if verbose:
-                        print(f"  [OK] {store_name}: scraped {len(products)} products")
-                    if REQUEST_DELAY > 0:
-                        time.sleep(REQUEST_DELAY)
+                        logger.info("OK %s: scraped %s products", store_name, len(products))
                     return products
 
         except Exception as e:
             if verbose:
-                print(f"  [WARN] {store_name}: scrape failed ({e}), using curated data")
+                logger.warning("%s scrape failed (%s), using curated data", store_name, e)
+
+    if not products and store_url:
+        try:
+            site_cfg = SiteConfig(
+                name=store_name,
+                base_url=store_url,
+                max_products=20,
+            )
+            crawled = crawl_site(site_cfg, _CLIENT)
+            for item in crawled:
+                name = str(item.get("name") or "").strip()
+                price_val = item.get("price") or 0
+                try:
+                    price = float(price_val)
+                except (TypeError, ValueError):
+                    price = 0
+                if not name or price <= 0:
+                    continue
+                if not _matches_query(name, query):
+                    continue
+                products.append({
+                    "product": name,
+                    "price": price,
+                    "rating": 4,
+                    "reviews": 0,
+                    "in_stock": True,
+                    "category": "electronics",
+                    "source_store": store_name,
+                    "store_type": store_type,
+                    "source_url": item.get("url") or store_url,
+                    "description": f"From {store_name}",
+                })
+            if products and verbose:
+                logger.info("OK %s: crawled %s products", store_name, len(products))
+                return products
+        except Exception as exc:
+            if verbose:
+                logger.warning("%s crawl fallback failed (%s)", store_name, exc)
 
     # Fallback: use curated demo data
     curated = STORE_PRODUCTS.get(store_id, [])
@@ -1257,9 +1357,7 @@ def fetch_all_stores(query: str = None, max_per_store: int = 20, verbose: bool =
     search_term = query if query else "electronics"
 
     if verbose:
-        print(f"\n{'='*60}")
-        print(f"  Scraping {len(TARGET_STORES)} stores for: '{search_term}'")
-        print(f"{'='*60}")
+        logger.info("Scraping %s stores for: '%s'", len(TARGET_STORES), search_term)
 
     max_workers = max(1, min(int(SCRAPER_MAX_WORKERS), len(TARGET_STORES)))
 
@@ -1275,7 +1373,7 @@ def fetch_all_stores(query: str = None, max_per_store: int = 20, verbose: bool =
                 prods = future.result()
             except Exception as e:
                 if verbose:
-                    print(f"  [WARN] {store['name']}: error ({e})")
+                    logger.warning("%s: error (%s)", store["name"], e)
                 continue
 
             for p in prods[:max_per_store]:
@@ -1287,7 +1385,7 @@ def fetch_all_stores(query: str = None, max_per_store: int = 20, verbose: bool =
 
     if not all_products and query:
         if verbose:
-            print("  [WARN] No matches found. Using broad catalog fallback.")
+            logger.warning("No matches found. Using broad catalog fallback.")
         for store in TARGET_STORES:
             store_id = store["id"]
             curated = STORE_PRODUCTS.get(store_id, [])
@@ -1312,8 +1410,7 @@ def fetch_all_stores(query: str = None, max_per_store: int = 20, verbose: bool =
                 seen.add(key)
 
     if verbose:
-        print(f"\n  Total unique products: {len(all_products)}")
-        print(f"{'='*60}\n")
+        logger.info("Total unique products: %s", len(all_products))
 
     return all_products
 

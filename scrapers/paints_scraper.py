@@ -6,12 +6,22 @@ Uses two sources:
 
 Products are re-labelled as art/paint supplies for demo purposes.
 """
-import time
 import re
 import random
-import requests
 from bs4 import BeautifulSoup
 from config import REQUEST_TIMEOUT, REQUEST_DELAY
+from scraper.http_client import HttpClient, HttpClientConfig
+from utils.logger import get_logger
+
+logger = get_logger("scrapers.paints")
+
+_CLIENT = HttpClient(
+    config=HttpClientConfig(
+        timeout=REQUEST_TIMEOUT,
+        min_delay=max(2.0, float(REQUEST_DELAY)),
+        max_delay=max(5.0, float(REQUEST_DELAY)),
+    )
+)
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PriceBot/1.0)"}
 
@@ -45,7 +55,7 @@ def _fetch_from_fakestoreapi() -> list[dict]:
     url = "https://fakestoreapi.com/products"
     products = []
     try:
-        r = requests.get(url, timeout=REQUEST_TIMEOUT, headers=HEADERS)
+        r = _CLIENT.get(url, headers=HEADERS)
         r.raise_for_status()
         data = r.json()
 
@@ -69,7 +79,7 @@ def _fetch_from_fakestoreapi() -> list[dict]:
                 "source_url":  "https://fakestoreapi.com",
             })
     except Exception as exc:
-        print(f"[paints_scraper] FakeStore error: {exc}")
+        logger.warning("FakeStore error: %s", exc)
     return products
 
 
@@ -79,7 +89,7 @@ def _fetch_from_scrapeme(max_pages: int = 2) -> list[dict]:
     for page in range(1, max_pages + 1):
         url = f"https://scrapeme.live/shop/page/{page}/"
         try:
-            r = requests.get(url, timeout=REQUEST_TIMEOUT, headers=HEADERS)
+            r = _CLIENT.get(url, headers=HEADERS)
             r.raise_for_status()
             soup = BeautifulSoup(r.text, "html.parser")
             items = soup.select("li.product")
@@ -110,9 +120,8 @@ def _fetch_from_scrapeme(max_pages: int = 2) -> list[dict]:
                     "source_url":  "https://scrapeme.live/shop",
                 })
 
-            time.sleep(REQUEST_DELAY)
         except Exception as exc:
-            print(f"[paints_scraper] Scrapeme page {page} error: {exc}")
+            logger.warning("Scrapeme page %s error: %s", page, exc)
             continue
 
     return products

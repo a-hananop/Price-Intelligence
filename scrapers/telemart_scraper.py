@@ -2,11 +2,21 @@
 Telemart Scraper — https://www.telemart.pk/
 Real-time scraper for mobile phones and electronics in Pakistan.
 """
-import time
 import re
-import requests
 from bs4 import BeautifulSoup
 from config import REQUEST_TIMEOUT, REQUEST_DELAY
+from scraper.http_client import HttpClient, HttpClientConfig
+from utils.logger import get_logger
+
+logger = get_logger("scrapers.telemart")
+
+_CLIENT = HttpClient(
+    config=HttpClientConfig(
+        timeout=REQUEST_TIMEOUT,
+        min_delay=max(2.0, float(REQUEST_DELAY)),
+        max_delay=max(5.0, float(REQUEST_DELAY)),
+    )
+)
 
 BASE_URL = "https://www.telemart.pk"
 HEADERS = {
@@ -31,7 +41,7 @@ def fetch_telemart(category: str = "mobiles", max_pages: int = 1, query: str = N
     for page in range(1, max_pages + 1):
         url = url_template.format(page)
         try:
-            r = requests.get(url, timeout=REQUEST_TIMEOUT, headers=HEADERS)
+            r = _CLIENT.get(url, headers=HEADERS)
             r.raise_for_status()
             soup = BeautifulSoup(r.text, "html.parser")
 
@@ -82,10 +92,8 @@ def fetch_telemart(category: str = "mobiles", max_pages: int = 1, query: str = N
                     "source_url":  url,
                 })
 
-            time.sleep(REQUEST_DELAY)
-
         except Exception as exc:
-            print(f"[telemart_scraper] Page {page} error: {exc}")
+            logger.warning("Page %s error: %s", page, exc)
             continue
 
     return products

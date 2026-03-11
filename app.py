@@ -9,6 +9,7 @@ from __future__ import annotations
 from dotenv import load_dotenv
 load_dotenv()
 
+import os
 import re
 import threading
 import time
@@ -17,7 +18,22 @@ from typing import Any
 
 import requests
 from flask import Flask, jsonify, request, render_template
-from config import BRANCHES, CATEGORY_META, STORES, PHYSICAL_STORES, ONLINE_STORES
+from config import (
+    BRANCHES,
+    CATEGORY_META,
+    GROQ_API_KEY,
+    MAPTILER_API_KEY,
+    MAPTILER_BASE_URL,
+    MAPTILER_CONNECT_TIMEOUT_SECONDS,
+    MAPTILER_PROFILE,
+    MAPTILER_READ_TIMEOUT_SECONDS,
+    OSRM_BASE_URL,
+    OSRM_CONNECT_TIMEOUT_SECONDS,
+    OSRM_READ_TIMEOUT_SECONDS,
+    STORES,
+    PHYSICAL_STORES,
+    ONLINE_STORES,
+)
 from scrapers import fetch_category
 from services.prediction_service import rank_branches
 from services.decision_service import recommend
@@ -75,6 +91,10 @@ _AI_INSIGHTS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _AI_INSIGHTS_CACHE_LOCK = threading.Lock()
 _DEFAULT_INSIGHTS_LAT = 33.6844
 _DEFAULT_INSIGHTS_LON = 73.0479
+_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+_CHAT_AI_MODEL = os.environ.get("GROQ_CHAT_MODEL", os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"))
+_CHAT_AI_CONNECT_TIMEOUT = float(os.environ.get("CHAT_AI_CONNECT_TIMEOUT_SECONDS", "0.8"))
+_CHAT_AI_READ_TIMEOUT = float(os.environ.get("CHAT_AI_READ_TIMEOUT_SECONDS", "2.6"))
 
 _CATEGORY_HINTS = {
     "laptop": {"laptop", "notebook", "macbook", "thinkpad", "vivobook", "ideapad", "inspiron", "xps", "nitro", "alienware"},
@@ -102,6 +122,40 @@ _USE_CASE_HINTS = {
     "study": {"study", "student", "school", "college"},
     "student": {"study", "student", "school", "college"},
 }
+_BRAND_HINTS = {
+    "infinix": {"infinix"},
+    "samsung": {"samsung"},
+    "vivo": {"vivo"},
+    "realme": {"realme"},
+    "redmi": {"redmi", "redme"},
+    "xiaomi": {"xiaomi", "mi"},
+    "oppo": {"oppo"},
+    "tecno": {"tecno"},
+    "itel": {"itel"},
+    "nokia": {"nokia"},
+    "oneplus": {"oneplus", "one plus"},
+    "apple": {"apple", "iphone", "ipad"},
+    "google": {"google", "pixel"},
+    "honor": {"honor"},
+    "qmobile": {"qmobile", "q mobile"},
+}
+_MOBILE_BRAND_FALLBACK = [
+    "infinix",
+    "realme",
+    "samsung",
+    "vivo",
+    "redmi",
+    "xiaomi",
+    "oppo",
+    "tecno",
+    "itel",
+    "nokia",
+    "oneplus",
+    "apple",
+    "google",
+    "honor",
+    "qmobile",
+]
 _SCRAPER_QUERY_STOPWORDS = {
     "cheap",
     "best",
@@ -194,6 +248,116 @@ def _safe_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return number
+
+
+def _fetch_route(
+    base_url: str,
+    profile: str,
+    start_lat: float,
+    start_lon: float,
+    end_lat: float,
+    end_lon: float,
+    api_key: str | None,
+    timeout: tuple[float, float],
+) -> dict | None:
+    url = f"{base_url.rstrip('/')}/route/v1/{profile}/{start_lon},{start_lat};{end_lon},{end_lat}"
+    params = {
+        "overview": "full",
+        "steps": "true",
+        "geometries": "geojson",
+    }
+    if api_key:
+        params["key"] = api_key
+    headers = {"User-Agent": "price-intelligence/1.0 (routing)"}
+
+    response = requests.get(url, params=params, headers=headers, timeout=timeout)
+    response.raise_for_status()
+    payload = response.json() or {}
+    routes = payload.get("routes") or []
+    if not routes:
+        return None
+
+    route = routes[0] or {}
+    geometry = route.get("geometry")
+    if not geometry:
+        return None
+
+    legs = route.get("legs") or []
+    steps = legs[0].get("steps", []) if legs else []
+    steps_out = []
+    for step in steps:
+        maneuver = step.get("maneuver") or {}
+        steps_out.append({
+            "distance": step.get("distance", 0),
+            "duration": step.get("duration", 0),
+            "name": step.get("name", ""),
+            "maneuver": {
+                "type": maneuver.get("type", ""),
+                "modifier": maneuver.get("modifier", ""),
+                "location": maneuver.get("location") or [],
+            },
+        })
+
+    distance_m = float(route.get("distance", 0.0) or 0.0)
+    duration_s = float(route.get("duration", 0.0) or 0.0)
+    return {
+        "distance_km": round(distance_m / 1000.0, 2),
+        "duration_min": round(duration_s / 60.0, 2),
+        "geometry": geometry,
+        "steps": steps_out,
+    }
+
+
+def _get_route_data(
+    start_lat: float,
+    start_lon: float,
+    end_lat: float,
+    end_lon: float,
+) -> dict | None:
+    profile = (MAPTILER_PROFILE or "driving").strip().lower()
+    if MAPTILER_API_KEY and MAPTILER_BASE_URL:
+        try:
+            timeout = (
+                max(0.3, float(MAPTILER_CONNECT_TIMEOUT_SECONDS)),
+                max(0.6, float(MAPTILER_READ_TIMEOUT_SECONDS)),
+            )
+            route = _fetch_route(
+                MAPTILER_BASE_URL,
+                profile,
+                start_lat,
+                start_lon,
+                end_lat,
+                end_lon,
+                MAPTILER_API_KEY,
+                timeout,
+            )
+            if route:
+                route["provider"] = "maptiler"
+                return route
+        except Exception:
+            pass
+
+    try:
+        timeout = (
+            max(0.3, float(OSRM_CONNECT_TIMEOUT_SECONDS)),
+            max(0.6, float(OSRM_READ_TIMEOUT_SECONDS)),
+        )
+        route = _fetch_route(
+            OSRM_BASE_URL,
+            profile,
+            start_lat,
+            start_lon,
+            end_lat,
+            end_lon,
+            None,
+            timeout,
+        )
+        if route:
+            route["provider"] = "osrm"
+            return route
+    except Exception:
+        return None
+    return None
 
 
 def _safe_int(value: Any, default: int) -> int:
@@ -497,6 +661,70 @@ def _query_relevance_terms(text: str) -> set[str]:
     return terms
 
 
+def _extract_brand_matches(query: str) -> list[str]:
+    text = str(query or "").lower()
+    if not text:
+        return []
+    matches: list[tuple[int, str]] = []
+    for brand, terms in _BRAND_HINTS.items():
+        for term in terms:
+            if not term:
+                continue
+            if re.search(rf"\b{re.escape(term)}\b", text):
+                matches.append((text.find(term), brand))
+                break
+    if not matches:
+        return []
+    matches.sort(key=lambda item: item[0])
+    ordered = []
+    seen = set()
+    for _, brand in matches:
+        if brand in seen:
+            continue
+        seen.add(brand)
+        ordered.append(brand)
+    return ordered
+
+
+def _brand_preferences(query: str, filters: dict | None) -> list[str]:
+    matches = _extract_brand_matches(query)
+    if not matches:
+        return []
+    category = _normalize_label(filters.get("category"), _CATEGORY_ALIASES) if filters else None
+    if not category:
+        category = _guess_query_category(query, filters)
+    if category == "mobile":
+        return matches + [b for b in _MOBILE_BRAND_FALLBACK if b not in matches]
+    return matches
+
+
+def _remove_brand_terms(query: str, brands: list[str]) -> str:
+    if not brands:
+        return str(query or "").strip()
+    cleaned = str(query or "")
+    for brand in brands:
+        for term in _BRAND_HINTS.get(brand, {brand}):
+            if not term:
+                continue
+            cleaned = re.sub(rf"\b{re.escape(term)}\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _brand_match_bonus(name: str | None, brand_preferences: list[str]) -> float:
+    if not brand_preferences:
+        return 0.0
+    name_text = str(name or "").lower()
+    if not name_text:
+        return 0.0
+    for idx, brand in enumerate(brand_preferences):
+        terms = _BRAND_HINTS.get(brand, {brand})
+        for term in terms:
+            if term and re.search(rf"\b{re.escape(term)}\b", name_text):
+                return max(0.3, 1.8 - (idx * 0.2))
+    return 0.0
+
+
 def _filter_relevant_products(
     products: list[dict],
     query: str,
@@ -576,6 +804,7 @@ def _rank_products(products: list[dict], query: str, filters: dict | None) -> li
     query_terms = _tokenize(query)
     semantic_terms = _semantic_terms(filters)
     budget = filters.get("budget") if filters else None
+    brand_preferences = _brand_preferences(query, filters)
 
     def score(product: dict) -> float:
         name_terms = _tokenize(product.get("product") or product.get("name"))
@@ -597,6 +826,8 @@ def _rank_products(products: list[dict], query: str, filters: dict | None) -> li
 
         if price is not None:
             rank_score += max(0.0, 1.2 - (price / 1_000_000.0))
+
+        rank_score += _brand_match_bonus(product.get("product") or product.get("name"), brand_preferences)
 
         return rank_score
 
@@ -868,23 +1099,126 @@ def _compose_chat_message(
         candidates = candidates[:4]
         if candidates:
             quoted = ", ".join(f"\"{item}\"" for item in candidates)
-            return f"**Try:** {quoted}."
+            return f"Try one of these searches: {quoted}."
         return "Try a shorter brand + model name, e.g., \"Samsung A15\" or \"Galaxy A15 128GB\"."
 
-    parts: list[str] = []
+    primary: list[str] = []
+    secondary: list[str] = []
     if no_match:
-        parts.append("No exact match — showing the closest options.")
+        primary.append("I couldn't find an exact match, so here are the closest options.")
     if recommended_product:
-        parts.append(f"**Top pick:** {recommended_product}.")
+        primary.append(f"The best option right now is {recommended_product}.")
     if reason:
-        parts.append(f"**Why:** {str(reason).strip()}")
+        reason_text = str(reason).strip()
+        if reason_text:
+            primary.append(reason_text)
     if alternatives:
-        parts.append("**Other options:** " + "; ".join(alternatives[:3]) + ".")
-    if suggestions:
-        parts.append("**Try:** " + ", ".join(f"\"{s}\"" for s in suggestions[:4]) + ".")
-    if not parts:
+        secondary.append("You could also consider " + "; ".join(alternatives[:3]) + ".")
+    if suggestions and no_match:
+        secondary.append(
+            "If you want to refine, searches like "
+            + ", ".join(f"\"{s}\"" for s in suggestions[:4])
+            + " might help."
+        )
+    if not primary and not secondary:
         return "I couldn't find enough detail yet. Try a shorter model name or a brand + series."
-    return "\n\n".join(parts)
+    if primary and secondary:
+        return " ".join(primary) + "\n\n" + " ".join(secondary)
+    if primary:
+        return " ".join(primary)
+    return " ".join(secondary)
+
+
+def _generate_chat_ai_response(
+    user_query: str,
+    context_hint: str | None,
+    recommendation: dict,
+    alternatives: list[str],
+    reason: str | None,
+    suggestions: list[str],
+    no_match: bool,
+    chat_history: list[dict] | None,
+) -> str | None:
+    api_key = (GROQ_API_KEY or "").strip()
+    if not api_key:
+        return None
+
+    best = recommendation.get("best_overall") or {}
+    cheapest = recommendation.get("cheapest_item") or {}
+    nearest = recommendation.get("nearest_branch") or {}
+    duration_label = str(best.get("duration_min") or "").strip()
+
+    history_lines: list[str] = []
+    for item in (chat_history or [])[-6:]:
+        role = str(item.get("role") or "user").strip().lower()
+        text = str(item.get("text") or "").strip()
+        if text:
+            history_lines.append(f"{role}: {text}")
+    history_blob = "\n".join(history_lines)
+
+    context_lines = [
+        f"Context hint: {context_hint}" if context_hint else "",
+        f"Best product: {best.get('product')}",
+        f"Best store: {best.get('branch_name')}",
+        f"Best price: {best.get('product_price')}",
+        f"Best total cost: {best.get('grand_total')}",
+        f"Distance km: {best.get('distance_km')}",
+        f"Travel time min: {duration_label}",
+        f"Cheapest alternative: {cheapest.get('product')} at {cheapest.get('branch_name')} price {cheapest.get('product_price')}",
+        f"Nearest alternative: {nearest.get('product')} at {nearest.get('branch_name')} distance {nearest.get('distance_km')}",
+        f"Other options: {', '.join(alternatives[:3])}" if alternatives else "",
+        f"Reasoning: {reason}" if reason else "",
+        f"No exact match: {no_match}",
+        f"Suggested searches: {', '.join(suggestions[:4])}" if suggestions else "",
+        f"Conversation history:\n{history_blob}" if history_blob else "",
+    ]
+    context_text = "\n".join(line for line in context_lines if line)
+
+    payload = {
+        "model": _CHAT_AI_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a concise shopping assistant for Pakistani electronics. "
+                    "Answer in 1-2 short paragraphs (one is fine). "
+                    "Be relevant to the user's query and chat history. "
+                    "Use only the provided context. "
+                    "Do not use rigid templates, headings, or bullet lists unless the user asks. "
+                    "Avoid labels like 'Top pick', 'Why', 'Other options', or 'Try'. "
+                    "If details are missing, say so."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"User question: {user_query}\n\n{context_text}",
+            },
+        ],
+        "temperature": 0.35,
+        "max_tokens": 220,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+    try:
+        response = requests.post(
+            _GROQ_URL,
+            headers=headers,
+            json=payload,
+            timeout=(
+                max(0.2, _CHAT_AI_CONNECT_TIMEOUT),
+                max(0.4, _CHAT_AI_READ_TIMEOUT),
+            ),
+        )
+        response.raise_for_status()
+        payload = response.json() or {}
+        choices = payload.get("choices") or []
+        if not choices:
+            return None
+        message = (choices[0].get("message") or {}).get("content") or ""
+        message = str(message).strip()
+        return message or None
+    except Exception:
+        return None
 
 
 def _avg(values: list[float]) -> float | None:
@@ -1110,6 +1444,23 @@ def api_stores():
         "online_count": len(ONLINE_STORES),
         "stores": STORES,
     })
+
+
+@app.route("/api/route", methods=["POST"])
+def api_route():
+    data = request.get_json(silent=True) or {}
+    start_lat = _safe_float(data.get("start_lat") or data.get("user_lat"))
+    start_lon = _safe_float(data.get("start_lon") or data.get("user_lon"))
+    end_lat = _safe_float(data.get("end_lat") or data.get("store_lat") or data.get("lat"))
+    end_lon = _safe_float(data.get("end_lon") or data.get("store_lon") or data.get("lon"))
+
+    if start_lat is None or start_lon is None or end_lat is None or end_lon is None:
+        return jsonify({"error": "start_lat, start_lon, end_lat, end_lon are required"}), 400
+
+    route = _get_route_data(start_lat, start_lon, end_lat, end_lon)
+    if not route:
+        return jsonify({"error": "Route unavailable. Try again or check routing config."}), 502
+    return jsonify(route)
 
 
 @app.route("/ai-insights", methods=["GET"])
@@ -1386,6 +1737,11 @@ def search_products():
         category = _normalize_label(filters.get("category"), _CATEGORY_ALIASES) if filters else None
         if category:
             filters["category"] = category
+        matched_brands = _extract_brand_matches(query)
+        if matched_brands:
+            if filters is None:
+                filters = {}
+            filters["brands"] = matched_brands
 
         scraper_query = _build_scraper_query(query, filters)
         scrape_cat = category or "electronics"
@@ -1407,6 +1763,14 @@ def search_products():
             results = _apply_budget_filter(results, filters.get("budget"))
 
         ranked_results = _rank_products(results, query, filters)
+
+        if not ranked_results and results and matched_brands:
+            relaxed_query = _remove_brand_terms(query, matched_brands)
+            if not relaxed_query:
+                relaxed_query = category or "mobile"
+            ranked_results = _rank_products(results, relaxed_query, filters)
+            if ranked_results and not fallback_type:
+                fallback_type = "brand_fallback"
 
         # if the initial ranking yielded nothing but we did receive raw
         # products (often due to scrapers returning generic data when the
@@ -1675,6 +2039,11 @@ def api_intelligence():
         scraper_query, semantic_filters, budget_value = _query_to_scraper_terms(query, budget_value)
         scrape_cat = semantic_filters.get("category") if semantic_filters else None
         scrape_cat = scrape_cat or "electronics"
+        matched_brands = _extract_brand_matches(query)
+        if matched_brands:
+            if semantic_filters is None:
+                semantic_filters = {}
+            semantic_filters["brands"] = matched_brands
         products = _get_products(scrape_cat, pages, query=scraper_query)
         if not products and query and scraper_query != query:
             products = _get_products(scrape_cat, pages, query=query)
@@ -1689,6 +2058,14 @@ def api_intelligence():
         fallback_type = None
         no_match = False
         category_guess = _guess_query_category(query, semantic_filters)
+
+        if not products and matched_brands and raw_products:
+            relaxed_query = _remove_brand_terms(query, matched_brands)
+            if not relaxed_query:
+                relaxed_query = category_guess or "mobile"
+            products = _filter_relevant_products(raw_products, relaxed_query, semantic_filters)
+            if products:
+                fallback_type = "brand_fallback"
 
         if not products:
             # Prefer category-specific alternatives over loose matching for
@@ -1778,6 +2155,9 @@ def api_ai_chat():
     pages = max(1, min(3, _safe_int(data.get("pages"), 1)))
     budget_value = _safe_float(data.get("budget"))
     user_id = _resolve_user_id(data)
+    chat_history = data.get("history") or data.get("chat_history") or []
+    if not isinstance(chat_history, list):
+        chat_history = []
 
     try:
         from services.intelligence_service import generate_intelligence
@@ -1789,6 +2169,9 @@ def api_ai_chat():
         )
 
         user_query, context_hint = _split_chat_context(raw_query)
+        payload_context = str(data.get("context") or "").strip()
+        if payload_context:
+            context_hint = payload_context
 
         # 1) Parse query using semantic_search_service.
         semantic_filters = parse_user_query(user_query)
@@ -1801,6 +2184,12 @@ def api_ai_chat():
                 if parsed_budget is not None and parsed_budget > 0:
                     budget_value = parsed_budget
 
+        matched_brands = _extract_brand_matches(user_query)
+        if matched_brands:
+            if semantic_filters is None:
+                semantic_filters = {}
+            semantic_filters["brands"] = matched_brands
+
         # 2) Fetch products using scrapers.
         scraper_query = _build_scraper_query(user_query, semantic_filters)
         scrape_cat = semantic_filters.get("category") if semantic_filters else None
@@ -1812,10 +2201,16 @@ def api_ai_chat():
             products = _get_products(scrape_cat, pages, query=user_query)
         if budget_value is not None:
             products = _apply_budget_filter(products, budget_value)
+        raw_products = list(products)
         products = _filter_relevant_products(products, user_query, semantic_filters)
 
         no_match = False
         category_guess = None
+        if not products and matched_brands:
+            relaxed_query = _remove_brand_terms(user_query, matched_brands)
+            if not relaxed_query:
+                relaxed_query = _guess_query_category(user_query, semantic_filters) or "mobile"
+            products = _filter_relevant_products(raw_products, relaxed_query, semantic_filters)
         if not products:
             category_guess, fallback_products = _fallback_category_products(user_query, semantic_filters, budget_value)
             if fallback_products:
@@ -1928,7 +2323,17 @@ def api_ai_chat():
             or str(intelligence.get("summary") or "").strip()
         )
         suggestions = _build_search_suggestions(user_query, category_guess)
-        message = _compose_chat_message(
+        ai_message = _generate_chat_ai_response(
+            user_query=user_query,
+            context_hint=context_hint,
+            recommendation=recommendation,
+            alternatives=alternatives,
+            reason=reason,
+            suggestions=suggestions,
+            no_match=no_match,
+            chat_history=chat_history,
+        )
+        message = ai_message or _compose_chat_message(
             user_query=user_query,
             recommended_product=recommended_product,
             alternatives=alternatives,

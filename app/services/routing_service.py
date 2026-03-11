@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import time
 from typing import Any
 
@@ -21,6 +22,8 @@ from config import (
     MAPTILER_PROFILE,
     MAPTILER_READ_TIMEOUT_SECONDS,
     OSRM_BASE_URL as CONFIG_OSRM_BASE_URL,
+    OSRM_CONNECT_TIMEOUT_SECONDS,
+    OSRM_READ_TIMEOUT_SECONDS,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,8 +32,8 @@ _client: httpx.AsyncClient | None = None
 _active_base_url: str | None = None
 _client_lock = asyncio.Lock()
 _limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-_max_timeout_seconds = min(5.0, max(0.1, float(os.getenv("OSRM_TIMEOUT_SECONDS", "5.0"))))
-_soft_budget_seconds = min(5.0, max(0.1, float(os.getenv("OSRM_SOFT_BUDGET_SECONDS", "0.5"))))
+_max_timeout_seconds = max(10.0, float(os.getenv("OSRM_TIMEOUT_SECONDS", "25.0")))
+_soft_budget_seconds = max(0.5, float(os.getenv("OSRM_SOFT_BUDGET_SECONDS", "1.5")))
 _maptiler_client: httpx.AsyncClient | None = None
 _maptiler_lock = asyncio.Lock()
 _active_maptiler_base_url: str | None = None
@@ -88,15 +91,33 @@ async def _get_maptiler_client() -> httpx.AsyncClient | None:
         _maptiler_client = httpx.AsyncClient(
             base_url=base_url,
             timeout=httpx.Timeout(
-                connect=MAPTILER_CONNECT_TIMEOUT_SECONDS,
-                read=MAPTILER_READ_TIMEOUT_SECONDS,
-                write=MAPTILER_READ_TIMEOUT_SECONDS,
-                pool=MAPTILER_CONNECT_TIMEOUT_SECONDS,
+                connect=max(10.0, float(MAPTILER_CONNECT_TIMEOUT_SECONDS)),
+                read=max(25.0, float(MAPTILER_READ_TIMEOUT_SECONDS)),
+                write=max(10.0, float(MAPTILER_READ_TIMEOUT_SECONDS)),
+                pool=max(10.0, float(MAPTILER_CONNECT_TIMEOUT_SECONDS)),
             ),
             limits=_limits,
         )
         _active_maptiler_base_url = base_url
         return _maptiler_client
+
+
+def _retry_delay(attempt: int) -> float:
+    return min(6.0, 0.6 * (2 ** max(0, attempt - 1)) + random.uniform(0.0, 0.4))
+
+
+async def _retry_async(label: str, request_fn, max_attempts: int = 3):
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await request_fn()
+        except (httpx.TimeoutException, httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+            last_exc = exc
+            if attempt >= max_attempts:
+                break
+            logger.warning("%s retry %s/%s after error: %s", label, attempt, max_attempts, exc)
+            await asyncio.sleep(_retry_delay(attempt))
+    raise last_exc or RuntimeError("Routing request failed after retries")
 
 
 async def close_client() -> None:
@@ -144,44 +165,43 @@ async def get_route_distance(
     last_error: Exception | None = None
     started_at = time.perf_counter()
 
-    for attempt in range(2):
-        try:
-            remaining_budget = _remaining_soft_budget(started_at)
-            if remaining_budget <= 0 and attempt > 0:
-                break
+    async def _osrm_request():
+        remaining_budget = _remaining_soft_budget(started_at)
+        if remaining_budget <= 0:
+            raise httpx.TimeoutException("Soft budget exceeded")
 
-            client = await _get_client()
-            # Prefer sub-500ms response when possible; never exceed 5s.
-            per_request_timeout = min(
-                _max_timeout_seconds,
-                remaining_budget if remaining_budget > 0 else _max_timeout_seconds,
+        client = await _get_client()
+        per_request_timeout = min(
+            _max_timeout_seconds,
+            remaining_budget if remaining_budget > 0 else _max_timeout_seconds,
+        )
+        response = await client.get(path, params=params, timeout=per_request_timeout)
+        if response.status_code in {429, 500, 502, 503, 504}:
+            raise httpx.HTTPStatusError(
+                f"OSRM HTTP {response.status_code}", request=response.request, response=response
             )
-            response = await client.get(path, params=params, timeout=per_request_timeout)
-            response.raise_for_status()
+        response.raise_for_status()
 
-            payload = response.json()
-            routes = payload.get("routes") or []
-            if not routes:
-                raise ValueError("OSRM response does not contain routes")
+        payload = response.json()
+        routes = payload.get("routes") or []
+        if not routes:
+            raise ValueError("OSRM response does not contain routes")
 
-            route = routes[0]
-            distance_m = _safe_value(route, "distance")
-            duration_s = _safe_value(route, "duration")
-            if distance_m <= 0 or duration_s <= 0:
-                raise ValueError("OSRM route distance/duration is invalid")
+        route = routes[0]
+        distance_m = _safe_value(route, "distance")
+        duration_s = _safe_value(route, "duration")
+        if distance_m <= 0 or duration_s <= 0:
+            raise ValueError("OSRM route distance/duration is invalid")
 
-            return {
-                "distance_km": round(distance_m / 1000.0, 2),
-                "duration_min": round(duration_s / 60.0, 2),
-            }
-        except (httpx.TimeoutException, httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
-            last_error = exc
-            logger.warning(
-                "OSRM attempt %d failed (%s): %s",
-                attempt + 1,
-                type(exc).__name__,
-                exc,
-            )
+        return {
+            "distance_km": round(distance_m / 1000.0, 2),
+            "duration_min": round(duration_s / 60.0, 2),
+        }
+
+    try:
+        return await _retry_async("OSRM", _osrm_request, max_attempts=3)
+    except Exception as exc:
+        last_error = exc
 
     if MAPTILER_API_KEY and MAPTILER_BASE_URL:
         try:
@@ -190,31 +210,40 @@ async def get_route_distance(
                 client = await _get_maptiler_client()
                 if client:
                     profile = (MAPTILER_PROFILE or "driving").strip().lower()
-                    maptiler_path = f"/route/v1/{profile}/{start_lon},{start_lat};{end_lon},{end_lat}"
-                    maptiler_params = {"overview": "false", "alternatives": "false", "steps": "false", "key": MAPTILER_API_KEY}
+                    maptiler_path = f"/directions/v2/{profile}/{start_lon},{start_lat};{end_lon},{end_lat}"
+                    maptiler_params = {"overview": "false", "steps": "false", "key": MAPTILER_API_KEY}
                     maptiler_timeout = min(
                         _max_timeout_seconds,
                         remaining_budget if remaining_budget > 0 else _max_timeout_seconds,
                     )
-                    response = await client.get(maptiler_path, params=maptiler_params, timeout=maptiler_timeout)
-                    response.raise_for_status()
 
-                    payload = response.json()
-                    routes = payload.get("routes") or []
-                    if not routes:
-                        raise ValueError("MapTiler response does not contain routes")
+                    async def _maptiler_request():
+                        response = await client.get(maptiler_path, params=maptiler_params, timeout=maptiler_timeout)
+                        if response.status_code in {429, 500, 502, 503, 504}:
+                            raise httpx.HTTPStatusError(
+                                f"MapTiler HTTP {response.status_code}",
+                                request=response.request,
+                                response=response,
+                            )
+                        response.raise_for_status()
+                        payload = response.json()
+                        routes = payload.get("routes") or []
+                        if not routes:
+                            raise ValueError("MapTiler response does not contain routes")
 
-                    route = routes[0]
-                    distance_m = _safe_value(route, "distance")
-                    duration_s = _safe_value(route, "duration")
-                    if distance_m <= 0 or duration_s <= 0:
-                        raise ValueError("MapTiler route distance/duration is invalid")
+                        route = routes[0]
+                        distance_m = _safe_value(route, "distance")
+                        duration_s = _safe_value(route, "duration")
+                        if distance_m <= 0 or duration_s <= 0:
+                            raise ValueError("MapTiler route distance/duration is invalid")
 
-                    return {
-                        "distance_km": round(distance_m / 1000.0, 2),
-                        "duration_min": round(duration_s / 60.0, 2),
-                    }
-        except (httpx.TimeoutException, httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+                        return {
+                            "distance_km": round(distance_m / 1000.0, 2),
+                            "duration_min": round(duration_s / 60.0, 2),
+                        }
+
+                    return await _retry_async("MapTiler", _maptiler_request, max_attempts=3)
+        except Exception as exc:
             logger.warning("MapTiler routing failed (%s): %s", type(exc).__name__, exc)
 
     logger.error("OSRM unavailable after retry: %s", last_error)

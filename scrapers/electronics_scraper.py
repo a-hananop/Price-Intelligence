@@ -2,8 +2,15 @@
 Electronics scraper — https://fakestoreapi.com/products/category/electronics
 Free public API — no scraping restrictions.
 """
-import requests
 from config import REQUEST_TIMEOUT
+from scraper.http_client import HttpClient, HttpClientConfig
+from utils.logger import get_logger
+
+logger = get_logger("scrapers.electronics")
+
+_CLIENT = HttpClient(
+    config=HttpClientConfig(timeout=REQUEST_TIMEOUT, min_delay=0.0, max_delay=0.0)
+)
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PriceBot/1.0)"}
 API_URL = "https://fakestoreapi.com/products/category/electronics"
@@ -12,7 +19,7 @@ API_URL = "https://fakestoreapi.com/products/category/electronics"
 def fetch_electronics() -> list[dict]:
     products = []
     try:
-        r = requests.get(API_URL, timeout=REQUEST_TIMEOUT, headers=HEADERS)
+        r = _CLIENT.get(API_URL, headers=HEADERS)
         r.raise_for_status()
         data = r.json()
 
@@ -36,7 +43,7 @@ def fetch_electronics() -> list[dict]:
             })
 
     except Exception as exc:
-        print(f"[electronics_scraper] Error: {exc}")
+        logger.warning("Error: %s", exc)
 
     return products
 
