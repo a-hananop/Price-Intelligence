@@ -21,6 +21,8 @@ from config import (
     FUEL_COST_PER_KM,
     DELIVERY_BASE_FEE,
     DELIVERY_PER_KM,
+    DELIVERY_MIN_FEE,
+    DELIVERY_MAX_FEE,
     MAPTILER_API_KEY,
     MAPTILER_BASE_URL,
     MAPTILER_CONNECT_TIMEOUT_SECONDS,
@@ -333,7 +335,12 @@ def delivery_cost(distance_km: float, quantity: int = 1) -> dict:
     except (TypeError, ValueError):
         km = 0.0
     qty = max(1, int(quantity or 1))
-    per_item = round(float(DELIVERY_BASE_FEE) + (km * float(DELIVERY_PER_KM)), 2)
+    per_item = float(DELIVERY_BASE_FEE) + (km * float(DELIVERY_PER_KM))
+    if DELIVERY_MIN_FEE:
+        per_item = max(per_item, float(DELIVERY_MIN_FEE))
+    if DELIVERY_MAX_FEE:
+        per_item = min(per_item, float(DELIVERY_MAX_FEE))
+    per_item = round(per_item, 2)
     total = round(per_item * qty, 2)
     return {
         "per_item_fee": per_item,

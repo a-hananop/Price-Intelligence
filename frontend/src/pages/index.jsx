@@ -417,14 +417,25 @@ function RoutePanel({
 function RecCard({ title, item, color }) {
   if (!item) return null;
   const durationLabel = formatDuration(item.duration_min ?? item.duration ?? 0);
+  const branchType = String(item.branch_type || "").toLowerCase();
+  const deliveryFee = Number(item.delivery_fee ?? 0);
+  const availabilityLabel = branchType === "online"
+    ? "Delivery Available"
+    : deliveryFee > 0
+      ? "Physical + Delivery Available"
+      : branchType
+        ? `${branchType} only`
+        : "Availability N/A";
   return (
     <article className="glass-card rounded-2xl border border-white/12 p-4">
       <p className={`text-xs font-semibold uppercase tracking-[0.16em] ${color}`}>{title}</p>
       <h4 className="mt-1 line-clamp-1 text-sm font-bold text-white">{item.product || "N/A"}</h4>
       <p className="line-clamp-1 text-xs text-slate-300">{item.branch_name || "Unknown store"}</p>
+      <p className="mt-1 text-[11px] text-slate-400">{availabilityLabel}</p>
       <div className="mt-2 grid grid-cols-2 gap-1 text-[11px] text-slate-300">
         <span>Price: Rs. {num(item.product_price, 0).toLocaleString()}</span>
         <span>Total: Rs. {num(item.grand_total, 0).toLocaleString()}</span>
+        {deliveryFee > 0 && <span>Delivery: Rs. {deliveryFee.toLocaleString()} / item</span>}
         <span>{num(item.distance_km, 0).toFixed(1)} km</span>
         <span>Fuel: Rs. {num(item.fuel_cost, 0).toLocaleString()}</span>
         {durationLabel !== "0m" && <span>Time: {durationLabel}</span>}

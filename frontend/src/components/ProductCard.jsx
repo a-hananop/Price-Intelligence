@@ -76,6 +76,14 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
     };
   }, [item]);
 
+  const availabilityLabel = useMemo(() => {
+    const type = String(normalized.branchType || "").toLowerCase();
+    if (type === "online") return "Delivery Available";
+    if (normalized.deliveryFee > 0) return "Physical + Delivery Available";
+    if (type) return `${type} only`;
+    return "";
+  }, [normalized.branchType, normalized.deliveryFee]);
+
   const cardMotion = {
     hidden: { opacity: 0, y: 24 },
     show: {
@@ -165,6 +173,9 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
             </span>
           ) : null}
         </p>
+        {!!availabilityLabel && (
+          <p className="text-[11px] text-slate-400">{availabilityLabel}</p>
+        )}
         <div className="flex items-end justify-between gap-2 pt-2">
           <div>
             <p className="text-[11px] uppercase tracking-[0.16em] text-slate-400">Price</p>
@@ -176,7 +187,7 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
             )}
             {normalized.deliveryFee > 0 && (
               <p className="mt-1 text-[11px] text-slate-300">
-                Delivery: Rs. {normalized.deliveryFee.toLocaleString()}
+                Delivery: Rs. {normalized.deliveryFee.toLocaleString()} / item
                 {normalized.inPersonTotal > 0 && normalized.branchType !== "online"
                   ? ` | Visit: Rs. ${normalized.inPersonTotal.toLocaleString()}`
                   : ""}

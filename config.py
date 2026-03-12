@@ -79,8 +79,10 @@ LOCATION_COUNTRY_CODE = os.environ.get("LOCATION_COUNTRY_CODE", "pk").strip().lo
 LOCATION_SUGGEST_LIMIT = _int_env("LOCATION_SUGGEST_LIMIT", 7)
 
 # ── Delivery Fee Constants (Pakistan market) ──────────────────────────────────
-DELIVERY_BASE_FEE = _float_env("DELIVERY_BASE_FEE", 80.0)   # PKR
-DELIVERY_PER_KM   = _float_env("DELIVERY_PER_KM",   20.0)   # PKR/km
+DELIVERY_BASE_FEE = _float_env("DELIVERY_BASE_FEE", 250.0)   # PKR
+DELIVERY_PER_KM   = _float_env("DELIVERY_PER_KM",   1.25)    # PKR/km
+DELIVERY_MIN_FEE  = _float_env("DELIVERY_MIN_FEE",  300.0)   # PKR
+DELIVERY_MAX_FEE  = _float_env("DELIVERY_MAX_FEE",  450.0)   # PKR
 
 # ── Fuel / Travel Constants (Pakistan 2024-25) ────────────────────────────────
 FUEL_PRICE_PER_LITER = 300.0      # PKR per liter (petrol)
