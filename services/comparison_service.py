@@ -16,7 +16,7 @@ from typing import Any
 
 import requests
 
-from scrapers import fetch_category
+from services.product_data_service import fetch_products
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 _AI_MODEL = os.environ.get(
@@ -103,10 +103,10 @@ def _retrieve_products(query: str) -> list[dict]:
     if cached is not None:
         return cached
 
-    products = fetch_category("electronics", 1, query=query_key, verbose=False) or []
+    products = fetch_products(category="electronics", query=query_key, limit=200, verbose=False) or []
     if not products:
         # Fallback to general electronics pool if strict query returns empty.
-        products = fetch_category("electronics", 1, query=None, verbose=False) or []
+        products = fetch_products(category="electronics", query=None, limit=200, verbose=False) or []
 
     _cache_set(query_key, products)
     return products

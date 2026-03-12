@@ -1,1 +1,1 @@
-from utils.distance import get_distance, travel_cost, full_trip_analysis, haversine_km
+"""Utility package. Import submodules directly (e.g., utils.distance)."""

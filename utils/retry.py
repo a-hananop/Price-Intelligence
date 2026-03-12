@@ -52,9 +52,10 @@ async def async_retry(
             if attempt >= attempts:
                 break
             delay = _backoff_delay(attempt, config.backoff_base, config.backoff_max, config.jitter)
-            tag = f"{label} " if label else ""
-            logger.warning("%sretry %s/%s after error: %s", tag, attempt, attempts, exc)
             if on_retry:
                 on_retry(exc, attempt)
             await asyncio.sleep(delay)
+    if last_exc:
+        tag = f"{label} " if label else ""
+        logger.warning("%sretry failed after %s attempts: %s", tag, attempts, last_exc)
     raise last_exc or RuntimeError("Retry failed without exception")

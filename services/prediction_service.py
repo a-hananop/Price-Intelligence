@@ -16,7 +16,8 @@ import requests
 from config import BRANCHES, CATEGORY_META
 from services.deal_detection_service import detect_deal
 from services.price_history_service import get_trend, record_prices
-from utils.distance import full_trip_analysis
+from services.product_match_service import compute_product_identity
+from utils.distance import full_trip_analysis, delivery_cost
 
 _PREDICTION_AI_REASONING = (
     os.environ.get("PREDICTION_AI_REASONING", "false").strip().lower()
@@ -70,7 +71,12 @@ def _category_variants(value: str) -> set[str]:
 
 
 def _deal_query_key(product: dict, category: str) -> str:
+    product_id = str(product.get("product_id") or "").strip()
     name = str(product.get("product") or product.get("name") or category).strip().lower()
+    if not product_id and name:
+        product_id = compute_product_identity(name).get("product_id") or ""
+    if product_id:
+        return product_id
     return name or category.strip().lower()
 
 
@@ -387,6 +393,28 @@ def rank_branches(
             branch["lon"],
             product_price=best_price,
         )
+        delivery_distance_km = trip.get("distance_km", 0)
+        delivery_info = delivery_cost(delivery_distance_km, quantity=1)
+        delivery_fee = delivery_info.get("per_item_fee", 0)
+        delivery_total = round(best_price + float(delivery_fee or 0), 2)
+
+        branch_type = str(branch.get("type") or "").strip().lower()
+        delivery_supported = True if branch_type in {"online", "physical"} else False
+
+        in_person_total = round(best_price + float(trip.get("fuel_cost") or 0), 2)
+        best_channel = "delivery" if delivery_supported and delivery_total <= in_person_total else "in_person"
+
+        # For online-only stores, no travel cost should be counted.
+        if branch_type == "online":
+            trip["fuel_cost"] = 0
+            trip["time_cost"] = 0
+            trip["total_cost"] = 0
+            trip["duration_min"] = 0
+            trip["distance_km"] = 0
+            best_channel = "delivery"
+            in_person_total = None
+
+        effective_total = delivery_total if best_channel == "delivery" else in_person_total
 
         results.append(
             {
@@ -398,10 +426,16 @@ def rank_branches(
                 "time_cost": trip["time_cost"],
                 "travel_cost": trip["total_cost"],
                 "product_price": best_price,
-                "grand_total": trip["grand_total"],
+                "grand_total": effective_total,
                 "via": trip["via"],
                 "category_meta": CATEGORY_META.get(category, {}),
                 "score": _score(trip, priority),
+                "delivery_supported": delivery_supported,
+                "delivery_fee": delivery_fee,
+                "delivery_total": delivery_total,
+                "delivery_distance_km": delivery_distance_km,
+                "in_person_total": in_person_total,
+                "best_channel": best_channel,
             }
         )
 

@@ -32,6 +32,7 @@ import {
   getStores,
   getRoute,
   searchProducts,
+  getAvailableCategories,
   getLocationSuggestions,
 } from "../utils/api";
 import { formatDistanceMeters, formatEtaMinutes } from "../utils/ui";
@@ -441,6 +442,7 @@ export default function Home() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
+  const [availableCategories, setAvailableCategories] = useState([]);
   const [location, setLocation] = useState(DEFAULT_LOCATION);
   // attempt automatic geolocation once on mount
   useEffect(() => {
@@ -454,6 +456,35 @@ export default function Home() {
       );
     }
   }, []);
+  useEffect(() => {
+    let mounted = true;
+    getAvailableCategories(18)
+      .then((payload) => {
+        if (!mounted) return;
+        setAvailableCategories(Array.isArray(payload?.categories) ? payload.categories : []);
+      })
+      .catch(() => {
+        if (mounted) setAvailableCategories([]);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const visibleCategories = useMemo(() => {
+    const list = Array.isArray(availableCategories) ? availableCategories : [];
+    const nonGeneric = list.filter((item) => item?.key && item.key !== "electronics");
+    return nonGeneric.length ? nonGeneric : list;
+  }, [availableCategories]);
+
+  const categoryPlaceholders = useMemo(() => {
+    const labels = (visibleCategories || [])
+      .map((item) => item?.label)
+      .filter(Boolean)
+      .slice(0, 4);
+    if (!labels.length) return undefined;
+    return labels.map((label) => `Try: ${label} products`);
+  }, [visibleCategories]);
   const [locationDraft, setLocationDraft] = useState({
     lat: String(DEFAULT_LOCATION.lat),
     lon: String(DEFAULT_LOCATION.lon),
@@ -555,7 +586,16 @@ export default function Home() {
   const recommendation = intelligence?.recommendation || {};
   const rankedProducts = useMemo(() => {
     const options = recommendation?.all_options || [];
-    return options.length ? options : fallbackResults;
+    if (!options.length) return fallbackResults;
+    const merged = [...options];
+    const seen = new Set(options.map((item) => String(item?.product_url || item?.url || item?.product || "").toLowerCase()));
+    fallbackResults.forEach((item) => {
+      const key = String(item?.product_url || item?.url || item?.product || "").toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      merged.push(item);
+    });
+    return merged;
   }, [recommendation, fallbackResults]);
 
   // products whose name contains the query as a whole word or phrase
@@ -1116,7 +1156,11 @@ export default function Home() {
       const data = await getIntelligence(payload);
       if (data?.error) throw new Error(data.error);
       setIntelligence(data);
-      setFallbackResults(Array.isArray(data?.category_products) ? data.category_products : []);
+      if (Array.isArray(data?.search_results) && data.search_results.length) {
+        setFallbackResults(data.search_results);
+      } else {
+        setFallbackResults(Array.isArray(data?.category_products) ? data.category_products : []);
+      }
 
       let summaryText = data.summary || "";
       if (data.fallback === "loose_matching") {
@@ -1299,7 +1343,31 @@ export default function Home() {
           {activeView === "optimizer" && (
             <>
               <HeroSection onSearchClick={() => searchAnchorRef.current?.scrollIntoView({ behavior: "smooth" })} />
-              <section ref={searchAnchorRef} className="reveal-block mb-5"><SearchBar onSearch={runSearch} isLoading={searchLoading} /></section>
+              <section className="reveal-block mb-4 rounded-2xl border border-white/10 bg-[#0b1327]/70 p-4 text-center">
+                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">Search Scope</p>
+                <p className="mt-2 text-sm text-slate-200">
+                  Search within the available categories below for best results.
+                </p>
+                <div className="mt-3 flex flex-wrap justify-center gap-2">
+                  {(visibleCategories || []).length ? (
+                    visibleCategories.map((cat) => (
+                      <button
+                        key={cat.key}
+                        type="button"
+                        onClick={() => runSearch(cat.label)}
+                        className="rounded-full border border-cyan-300/30 bg-cyan-400/10 px-3 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-400/20"
+                      >
+                        {cat.label} <span className="text-[10px] text-cyan-200/80">({cat.count})</span>
+                      </button>
+                    ))
+                  ) : (
+                    <span className="text-xs text-slate-400">No categories available yet.</span>
+                  )}
+                </div>
+              </section>
+              <section ref={searchAnchorRef} className="reveal-block mb-5">
+                <SearchBar onSearch={runSearch} isLoading={searchLoading} placeholders={categoryPlaceholders} />
+              </section>
 
               {/* location selector always visible */}
               <section className="reveal-block mb-4 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8">
@@ -1337,6 +1405,8 @@ export default function Home() {
                           key={`${item.display_name}-${idx}`}
                           className={`px-3 py-2 hover:bg-indigo-500/20 ${locActiveIndex === idx ? 'bg-indigo-500/30' : ''}`}
                           onMouseDown={(e) => { e.preventDefault(); pickLocSuggestion(item); }}
+                          onClick={(e) => { e.preventDefault(); pickLocSuggestion(item); }}
+                          onTouchStart={(e) => { e.preventDefault(); pickLocSuggestion(item); }}
                         >
                           {item.display_name}
                         </li>
@@ -1439,7 +1509,7 @@ export default function Home() {
                 </section>
 
                 <div className="reveal-block grid grid-cols-1 gap-4 md:grid-cols-2">
-                  {searchLoading ? [1, 2, 3, 4].map((i) => <div key={i} className="skeleton h-[300px] w-full rounded-2xl" />) : displayProducts.slice(0, 16).map((row, i) => <ProductCard key={`${row.branch_id || row.product}-${i}`} item={row} index={i} isBest={Boolean(bestBranchId) && row.branch_id === bestBranchId} onShowMap={handleShowMap} />)}
+                  {searchLoading ? [1, 2, 3, 4].map((i) => <div key={i} className="skeleton h-[300px] w-full rounded-2xl" />) : displayProducts.map((row, i) => <ProductCard key={`${row.branch_id || row.product}-${i}`} item={row} index={i} isBest={Boolean(bestBranchId) && row.branch_id === bestBranchId} onShowMap={handleShowMap} />)}
                   {!searchLoading && !displayProducts.length && <div className="glass-card col-span-full rounded-2xl border border-white/10 p-8 text-center text-slate-300">Search to get AI-ranked product recommendations with price, distance, fuel and prediction.</div>}
                 </div>
                 {/* Chat area */}

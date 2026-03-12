@@ -3,35 +3,32 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Loader2, Search, Sparkles, X } from "lucide-react";
 import { getSearchSuggestions } from "../utils/api";
 
-const STATIC_SUGGESTIONS = ["iPhone 15", "iPhone 14 Pro", "Samsung S24", "Google Pixel 8"];
-const PLACEHOLDERS = [
-  "Try: cheap gaming laptop under 200k",
-  "Try: iPhone 15 official PTA",
-  "Try: best OLED TV deal today",
-  "Try: compare MacBook vs Spectre",
+const DEFAULT_PLACEHOLDERS = [
+  "Try: search a product name (e.g., Infinix Hot 40i)",
+  "Try: gaming laptop under 200k",
+  "Try: 55 inch smart TV",
+  "Try: 1.5 ton inverter AC",
 ];
 
-export default function SearchBar({ onSearch, isLoading = false }) {
+export default function SearchBar({ onSearch, isLoading = false, placeholders = DEFAULT_PLACEHOLDERS }) {
   const inputRef = useRef(null);
   const panelRef = useRef(null);
+  const safePlaceholders = placeholders && placeholders.length ? placeholders : DEFAULT_PLACEHOLDERS;
   const [query, setQuery] = useState("");
   const [isFocused, setIsFocused] = useState(false);
-  const [suggestions, setSuggestions] = useState(STATIC_SUGGESTIONS);
+  const [suggestions, setSuggestions] = useState([]);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
   const [fetchingSuggestions, setFetchingSuggestions] = useState(false);
 
-  const visibleSuggestions = useMemo(
-    () => (suggestions.length ? suggestions.slice(0, 7) : STATIC_SUGGESTIONS),
-    [suggestions],
-  );
+  const visibleSuggestions = useMemo(() => suggestions.slice(0, 7), [suggestions]);
 
   useEffect(() => {
     const id = setInterval(() => {
-      setPlaceholderIndex((prev) => (prev + 1) % PLACEHOLDERS.length);
+      setPlaceholderIndex((prev) => (prev + 1) % safePlaceholders.length);
     }, 2400);
     return () => clearInterval(id);
-  }, []);
+  }, [safePlaceholders.length]);
 
   useEffect(() => {
     const onShortcut = (event) => {
@@ -48,16 +45,10 @@ export default function SearchBar({ onSearch, isLoading = false }) {
     let cancelled = false;
     const value = query.trim();
     const timeoutId = setTimeout(async () => {
-      if (!value) {
-        setSuggestions(STATIC_SUGGESTIONS);
-        setActiveIndex(-1);
-        return;
-      }
-
       setFetchingSuggestions(true);
       const items = await getSearchSuggestions(value, 8);
       if (!cancelled) {
-        setSuggestions(items.length ? items : STATIC_SUGGESTIONS);
+        setSuggestions(items);
         setActiveIndex(-1);
         setFetchingSuggestions(false);
       }
@@ -143,7 +134,7 @@ export default function SearchBar({ onSearch, isLoading = false }) {
           onBlur={() => setTimeout(() => setIsFocused(false), 120)}
           onKeyDown={handleKeyDown}
           className="w-full bg-transparent px-3 py-4 text-base text-white outline-none placeholder:text-slate-400 sm:px-4 sm:py-5 sm:text-lg"
-          placeholder={PLACEHOLDERS[placeholderIndex]}
+          placeholder={safePlaceholders[placeholderIndex % safePlaceholders.length]}
           aria-label="Search for products"
         />
 
@@ -152,7 +143,7 @@ export default function SearchBar({ onSearch, isLoading = false }) {
             type="button"
             onClick={() => {
               setQuery("");
-              setSuggestions(STATIC_SUGGESTIONS);
+              setSuggestions([]);
               setActiveIndex(-1);
               inputRef.current?.focus();
             }}
@@ -189,7 +180,7 @@ export default function SearchBar({ onSearch, isLoading = false }) {
             className="glass-card neon-border absolute left-0 right-0 top-[calc(100%+0.65rem)] rounded-2xl border border-white/15 p-3 sm:p-4"
           >
             <div className="mb-2.5 flex items-center justify-between px-1 text-xs text-slate-400 sm:text-sm">
-              <span>{query.trim() ? "AI Suggestions" : "Trending Searches"}</span>
+              <span>{query.trim() ? "Available matches" : "Popular searches"}</span>
               <span className="rounded-md bg-white/10 px-2 py-1 text-[10px] text-slate-300 sm:text-xs">
                 Ctrl/Cmd + K
               </span>
@@ -202,7 +193,7 @@ export default function SearchBar({ onSearch, isLoading = false }) {
                     <div key={item} className="skeleton h-9 w-full" />
                   ))}
                 </div>
-              ) : (
+              ) : visibleSuggestions.length ? (
                 visibleSuggestions.map((suggestion, index) => (
                   <button
                     key={`${suggestion}-${index}`}
@@ -220,6 +211,10 @@ export default function SearchBar({ onSearch, isLoading = false }) {
                     <span className="line-clamp-1">{suggestion}</span>
                   </button>
                 ))
+              ) : (
+                <div className="px-3 py-2 text-xs text-slate-400">
+                  No suggestions yet. Try a different keyword.
+                </div>
               )}
             </div>
           </motion.div>

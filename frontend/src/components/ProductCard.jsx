@@ -59,6 +59,10 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
       distanceKm: Number(row.distance_km ?? 0),
       fuelCost: Number(row.fuel_cost ?? 0),
       durationMin: Number(row.duration_min ?? 0),
+      deliveryFee: Number(row.delivery_fee ?? row.deliveryFee ?? 0),
+      deliveryTotal: Number(row.delivery_total ?? row.deliveryTotal ?? 0),
+      inPersonTotal: Number(row.in_person_total ?? row.inPersonTotal ?? 0),
+      bestChannel: row.best_channel || row.bestChannel || "",
       // include coordinates so navigation buttons can function
       lat: Number(row.lat ?? row.branch_lat ?? row.latitude ?? 0),
       lon: Number(row.lon ?? row.branch_lon ?? row.longitude ?? 0),
@@ -170,6 +174,14 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
                 Total: Rs. {normalized.totalCost.toLocaleString()}
               </p>
             )}
+            {normalized.deliveryFee > 0 && (
+              <p className="mt-1 text-[11px] text-slate-300">
+                Delivery: Rs. {normalized.deliveryFee.toLocaleString()}
+                {normalized.inPersonTotal > 0 && normalized.branchType !== "online"
+                  ? ` | Visit: Rs. ${normalized.inPersonTotal.toLocaleString()}`
+                  : ""}
+              </p>
+            )}
           </div>
           <div className="text-right text-xs text-slate-300">
             <div className="mb-1 inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-1">
@@ -180,6 +192,11 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
               <div className="inline-flex items-center gap-1 text-[11px] text-slate-400">
                 <MapPin className="h-3.5 w-3.5 text-indigo-300" />
                 {normalized.distanceKm.toFixed(1)} km
+              </div>
+            )}
+            {!!normalized.bestChannel && (
+              <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-1 text-[11px] text-slate-200">
+                {normalized.bestChannel === "delivery" ? "Delivery recommended" : "Visit recommended"}
               </div>
             )}
           </div>

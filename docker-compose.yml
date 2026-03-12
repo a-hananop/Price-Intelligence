@@ -1,0 +1,38 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: price_intelligence
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  flask_api:
+    build: .
+    env_file: .env
+    environment:
+      STORAGE_BACKEND: postgres
+      POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/price_intelligence
+    depends_on:
+      - postgres
+    ports:
+      - "5000:5000"
+    command: gunicorn -b 0.0.0.0:5000 app:app
+
+  crawler_worker:
+    build: .
+    env_file: .env
+    environment:
+      STORAGE_BACKEND: postgres
+      POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/price_intelligence
+    depends_on:
+      - postgres
+    command: python run_crawler.py
+
+volumes:
+  postgres_data:

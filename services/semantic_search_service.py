@@ -79,6 +79,10 @@ _CATEGORY_HINTS = {
     "headphone": {"headphone", "headphones", "earbuds", "airpods", "buds"},
     "smartwatch": {"watch", "smartwatch", "wearable"},
     "console": {"console", "ps5", "playstation", "xbox"},
+    "ac": {"ac", "aircon", "airconditioner", "inverter", "split", "ton"},
+    "paints": {"paint", "paints", "emulsion", "primer", "enamel"},
+    "cars": {"car", "sedan", "suv", "hatchback", "toyota", "honda", "suzuki"},
+    "bikes": {"bike", "bikes", "motorcycle", "yamaha", "bajaj", "cg125", "cd70"},
 }
 _CATEGORY_ALIASES = {
     "phone": "mobile",
@@ -88,6 +92,11 @@ _CATEGORY_ALIASES = {
     "notebook": "laptop",
     "television": "tv",
     "watch": "smartwatch",
+    "air conditioner": "ac",
+    "airconditioner": "ac",
+    "aircon": "ac",
+    "motorbike": "bikes",
+    "motorcycle": "bikes",
     "paint": "paints",
     "paints": "paints",
 }

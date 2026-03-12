@@ -294,4 +294,10 @@ def _fmt(r: dict) -> dict:
         "fuel_cost_score": r.get("fuel_cost_score", 0),
         "store_reliability": r.get("store_reliability", 0),
         "selection_score": r.get("selection_score", 0),
+        "delivery_supported": r.get("delivery_supported", False),
+        "delivery_fee": r.get("delivery_fee", 0),
+        "delivery_total": r.get("delivery_total", 0),
+        "delivery_distance_km": r.get("delivery_distance_km", 0),
+        "in_person_total": r.get("in_person_total", 0),
+        "best_channel": r.get("best_channel", ""),
     }

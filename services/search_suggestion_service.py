@@ -18,6 +18,9 @@ from typing import Any
 
 import requests
 
+from pipeline.database import SEARCH_TRENDS_TABLE_SQL
+from services.postgres_client import get_connection
+
 logger = logging.getLogger(__name__)
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -36,6 +39,7 @@ _TREND_TTL_SECONDS = int(os.environ.get("SUGGESTION_TREND_TTL_SECONDS", "604800"
 _TREND_LOCK = threading.Lock()
 _TREND_HISTORY: deque[tuple[float, str]] = deque(maxlen=_TREND_HISTORY_MAX)
 _TREND_COUNTS: Counter[str] = Counter()
+_TREND_DB_READY = False
 
 _CATEGORY_KEYWORDS = {
     "mobile": {
@@ -74,53 +78,13 @@ _CATEGORY_KEYWORDS = {
     "tv": {"tv", "smart tv", "television", "oled", "qled", "bravia"},
     "headphone": {"headphone", "headphones", "earbuds", "airpods", "buds"},
     "tablet": {"tablet", "ipad", "tab"},
+    "ac": {"ac", "aircon", "airconditioner", "inverter", "split", "ton"},
+    "paints": {"paint", "paints", "emulsion", "primer", "enamel"},
+    "cars": {"car", "sedan", "suv", "hatchback", "toyota", "honda", "suzuki"},
+    "bikes": {"bike", "bikes", "motorcycle", "yamaha", "bajaj", "cg125", "cd70"},
 }
 
-_CATEGORY_SEEDS = {
-    "mobile": [
-        "iPhone 15",
-        "iPhone 14 Pro",
-        "Samsung S24",
-        "Google Pixel 8",
-        "Redmi Note 13 Pro",
-        "Realme 9C",
-        "Infinix Hot 10 Play",
-        "QMobile i6",
-        "OnePlus 12",
-    ],
-    "laptop": [
-        "HP Victus Gaming Laptop",
-        "ASUS ROG Strix G16",
-        "Dell Inspiron 15",
-        "Lenovo IdeaPad Slim 5",
-        "MacBook Air M3",
-    ],
-    "tv": [
-        "Samsung 55 4K Smart TV",
-        "LG OLED TV",
-        "TCL QLED 50",
-        "Sony Bravia 55",
-    ],
-    "headphone": [
-        "Apple AirPods Pro 2",
-        "Samsung Galaxy Buds FE",
-        "Sony WH-1000XM5",
-        "JBL Tune 770NC",
-    ],
-    "tablet": [
-        "iPad 10th Gen",
-        "Samsung Galaxy Tab S9 FE",
-        "Xiaomi Pad 6",
-    ],
-}
-
-_GENERIC_SEEDS = [
-    "iPhone 15",
-    "Samsung S24",
-    "Google Pixel 8",
-    "HP Victus Gaming Laptop",
-    "ASUS ROG Strix G16",
-]
+# Static seeds removed to ensure suggestions are strictly based on DB contents.
 
 _STOP_WORDS = {
     "official",
@@ -219,10 +183,43 @@ def _purge_stale_locked(now_ts: float) -> None:
             _TREND_COUNTS.pop(old_query, None)
 
 
+def _ensure_trend_table() -> None:
+    global _TREND_DB_READY
+    if _TREND_DB_READY:
+        return
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(SEARCH_TRENDS_TABLE_SQL)
+            conn.commit()
+        _TREND_DB_READY = True
+    except Exception as exc:
+        logger.debug("Search trend table init failed: %s", exc)
+
+
 def track_search_query(query: str) -> None:
     cleaned = _normalize_text(query)
     if not cleaned:
         return
+
+    _ensure_trend_table()
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO search_trends (query, count, last_seen)
+                    VALUES (%s, 1, NOW())
+                    ON CONFLICT (query) DO UPDATE
+                    SET count = search_trends.count + 1,
+                        last_seen = NOW();
+                    """,
+                    (cleaned,),
+                )
+            conn.commit()
+        return
+    except Exception as exc:
+        logger.debug("Postgres trend update failed: %s", exc)
 
     now_ts = time.time()
     with _TREND_LOCK:
@@ -235,16 +232,30 @@ def _trend_candidates(query: str) -> list[tuple[str, float]]:
     query_norm = _normalize_text(query)
     query_tokens = set(_tokens(query_norm))
 
-    with _TREND_LOCK:
-        _purge_stale_locked(time.time())
-        ranked = _TREND_COUNTS.most_common(80)
-        latest_seen: dict[str, int] = {}
-        for idx, (_, q) in enumerate(reversed(_TREND_HISTORY)):
-            if q not in latest_seen:
-                latest_seen[q] = idx
+    _ensure_trend_table()
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT query, count, EXTRACT(EPOCH FROM (NOW() - last_seen)) as age_seconds
+                    FROM search_trends
+                    WHERE last_seen >= NOW() - INTERVAL %s
+                    ORDER BY count DESC
+                    LIMIT 80
+                    """,
+                    (f"{_TREND_TTL_SECONDS} seconds",),
+                )
+                rows = cur.fetchall()
+        ranked = [(row[0], int(row[1]), float(row[2] or 0)) for row in rows]
+    except Exception as exc:
+        logger.debug("Postgres trend read failed: %s", exc)
+        with _TREND_LOCK:
+            _purge_stale_locked(time.time())
+            ranked = [(q, c, 999.0) for q, c in _TREND_COUNTS.most_common(80)]
 
     out: list[tuple[str, float]] = []
-    for trend_query, count in ranked:
+    for trend_query, count, age_seconds in ranked:
         trend_tokens = set(_tokens(trend_query))
         if query_tokens:
             overlap = len(query_tokens & trend_tokens)
@@ -253,8 +264,7 @@ def _trend_candidates(query: str) -> list[tuple[str, float]]:
         else:
             overlap = 0
 
-        recency_idx = latest_seen.get(trend_query, 999)
-        recency_bonus = max(0.0, 1.0 - (recency_idx / 120.0))
+        recency_bonus = max(0.0, 1.0 - (age_seconds / float(_TREND_TTL_SECONDS)))
         score = (float(count) * 1.1) + (float(overlap) * 1.8) + recency_bonus
         out.append((trend_query, score))
 
@@ -446,42 +456,23 @@ def generate_search_suggestions(
 ) -> list[str]:
     """
     Generate search suggestions using:
-      - previous trend queries
-      - popular product list
-      - category relevance
-      - optional AI re-ranking/refinement
+      - database-backed product names only
     """
     clean_query = _normalize_text(query)
     limit = max(1, min(12, int(limit or 8)))
 
-    trend_scored = _trend_candidates(clean_query)
+    # Prefer DB-backed suggestion search (strictly from available products).
+    try:
+        from services.product_data_service import suggest_products
+
+        db_suggestions = suggest_products(clean_query, limit=limit)
+        if db_suggestions:
+            return db_suggestions[:limit]
+    except Exception:
+        db_suggestions = []
+
+    # Fallback to in-memory popular products snapshot (still DB-derived).
     product_scored = _product_candidates(clean_query, popular_products)
-    seed_scored = _seed_candidates(clean_query)
-
-    merged = _merge_candidates(trend_scored + product_scored + seed_scored)
-    if not merged:
-        merged = _merge_candidates(seed_scored) or list(_GENERIC_SEEDS)
-
-    trend_labels = [label for label, _ in sorted(trend_scored, key=lambda row: row[1], reverse=True)]
-    ai_ranked = _ai_refine(
-        query=clean_query or query,
-        merged_candidates=merged,
-        trend_candidates=trend_labels,
-        limit=limit,
-    )
-
-    if ai_ranked:
-        # Keep AI order while ensuring candidates remain clean and deduplicated.
-        final_bucket: set[str] = set()
-        final: list[str] = []
-        for item in ai_ranked + merged:
-            normalized = _normalize_text(item)
-            if not normalized or normalized in final_bucket:
-                continue
-            final_bucket.add(normalized)
-            final.append(item)
-            if len(final) >= limit:
-                break
-        return final
+    merged = _merge_candidates(product_scored)
 
     return merged[:limit]

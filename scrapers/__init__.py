@@ -1,38 +1,20 @@
 """
-scrapers/__init__.py — Electronics-only scraper dispatcher
-──────────────────────────────────────────────────────────
-Single entry point: fetch_category('electronics') or fetch_all()
+scrapers/__init__.py
+Compatibility wrapper that delegates to the crawler storage reader.
 """
-from scrapers.universal_scraper import fetch_all_stores
+from __future__ import annotations
 
-# Keep SCRAPER_MAP for backward compatibility with app.py
-SCRAPER_MAP = {
-    "electronics": [fetch_all_stores],
-    "paints": [],  # handled specially in fetch_category
-}
+import os
 
+from services.product_data_service import fetch_products
 
-from scrapers.paints_scraper import fetch_paints
-from scrapers.mobiles_scraper import fetch_mobiles
 
 def fetch_category(
     category: str = "electronics",
     max_pages: int = 2,
-    query: str = None,
+    query: str | None = None,
     verbose: bool = True,
 ) -> list[dict]:
-    """
-    Fetch products for the given category.
-    Dispatches to the appropriate scraper collection.  Currently supports
-    "electronics" (the generic universal scraper), "mobiles" (sample phone
-    site), and "paints" (fake paint/art supplies).  Additional categories
-    can be plugged here as needed.
-    """
-    cat = (category or "").strip().lower()
-    if cat == "paints":
-        # paints scraper ignores query but will still reskin items
-        return fetch_paints(max_pages)
-    if cat in {"mobiles", "mobile", "phones", "mobile phones"}:
-        return fetch_mobiles(max_pages)
-    # default to electronics for everything else
-    return fetch_all_stores(query=query, max_per_store=20, verbose=verbose)
+    per_page = int(os.getenv("PRODUCTS_PER_PAGE", "200"))
+    limit = max(1, max_pages) * per_page
+    return fetch_products(category=category, query=query, limit=limit, verbose=verbose)

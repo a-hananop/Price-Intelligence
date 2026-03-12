@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 import time
 from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+import os
 
 from network.headers import HeadersFactory
 from network.proxy_pool import ProxyPool
@@ -14,6 +16,7 @@ from utils.retry import RetryConfig, RetryableError, async_retry
 
 
 logger = get_logger("network.http")
+REQUEST_SEMAPHORE = asyncio.Semaphore(20)
 
 
 @dataclass
@@ -60,9 +63,9 @@ class AsyncHttpClient:
         *,
         headers_factory: HeadersFactory | None = None,
         proxy_pool: ProxyPool | None = None,
-        timeout_seconds: float = 12.0,
-        connect_timeout_seconds: float = 5.0,
-        read_timeout_seconds: float = 10.0,
+        timeout_seconds: float = 30.0,
+        connect_timeout_seconds: float = 10.0,
+        read_timeout_seconds: float = 20.0,
         max_connections: int = 500,
         max_connections_per_host: int = 10,
         max_bytes: int = 2_000_000,
@@ -80,12 +83,25 @@ class AsyncHttpClient:
         self.max_connections = max_connections
         self.max_connections_per_host = max_connections_per_host
         self.max_bytes = max_bytes
-        self.retry_config = retry_config or RetryConfig()
+        self.retry_config = retry_config or RetryConfig(
+            max_attempts=3,
+            backoff_base=1.0,
+            backoff_max=8.0,
+            jitter=0.0,
+        )
         self.retry_statuses = retry_statuses
         self.blocked_statuses = blocked_statuses
         self.renderer = renderer
         self.use_cloudscraper = use_cloudscraper
         self._session: aiohttp.ClientSession | None = None
+        self._session_cm: aiohttp.ClientSession | None = None
+
+    async def __aenter__(self) -> "AsyncHttpClient":
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.close()
 
     async def start(self) -> None:
         if self._session:
@@ -95,19 +111,31 @@ class AsyncHttpClient:
             connect=self.connect_timeout_seconds,
             sock_read=self.read_timeout_seconds,
         )
+        ssl_verify = os.getenv("CRAWLER_SSL_VERIFY", "false").lower() in ("1", "true", "yes")
+        ssl_option = None if ssl_verify else False
         connector = aiohttp.TCPConnector(
             limit=self.max_connections,
             limit_per_host=self.max_connections_per_host,
             ttl_dns_cache=300,
+            ssl=ssl_option,
         )
-        self._session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+        self._session_cm = aiohttp.ClientSession(timeout=timeout, connector=connector)
+        self._session = await self._session_cm.__aenter__()
+        if self.proxy_pool and hasattr(self.proxy_pool, "start"):
+            await self.proxy_pool.start()
 
     async def close(self) -> None:
-        if self._session:
+        if self._session_cm:
+            await self._session_cm.__aexit__(None, None, None)
+            self._session_cm = None
+            self._session = None
+        elif self._session:
             await self._session.close()
             self._session = None
         if self.renderer and hasattr(self.renderer, "close"):
             await self.renderer.close()
+        if self.proxy_pool and hasattr(self.proxy_pool, "close"):
+            await self.proxy_pool.close()
 
     async def fetch(
         self,
@@ -119,6 +147,7 @@ class AsyncHttpClient:
         render: bool = False,
         data: Any | None = None,
         json_payload: Any | None = None,
+        retry: bool = True,
     ) -> FetchResult:
         if render and self.renderer is not None:
             html = await self.renderer.render(url)
@@ -132,52 +161,63 @@ class AsyncHttpClient:
             req_headers = self.headers_factory.build(headers)
             start = time.monotonic()
             try:
-                async with self._session.request(
-                    method,
-                    url,
-                    headers=req_headers,
-                    proxy=proxy,
-                    data=data,
-                    json=json_payload,
-                ) as resp:
-                    text = await _read_limited(resp, self.max_bytes)
-                    elapsed = time.monotonic() - start
-                    status = resp.status
-                    if status in allow_statuses:
-                        pass
-                    elif status in self.blocked_statuses:
-                        raise BlockedError(status, url)
-                    if status >= 400 and status not in allow_statuses:
-                        if status in self.retry_statuses:
-                            raise RetryableError(f"HTTP {status}", status=status)
-                        raise FetchError(f"HTTP {status}")
-                    result = FetchResult(
-                        url=url,
-                        status=status,
-                        text=text,
-                        headers={k: str(v) for k, v in resp.headers.items()},
-                        proxy=proxy,
-                        elapsed=elapsed,
-                        final_url=str(resp.url),
-                    )
-                    if self.proxy_pool:
-                        await self.proxy_pool.report_success(proxy)
-                    return result
+                async with REQUEST_SEMAPHORE:
+                    async def _request_once(ssl_value: bool | None) -> FetchResult:
+                        async with self._session.request(
+                            method,
+                            url,
+                            headers=req_headers,
+                            proxy=proxy,
+                            data=data,
+                            json=json_payload,
+                            ssl=ssl_value,
+                        ) as resp:
+                            text = await _read_limited(resp, self.max_bytes)
+                            elapsed = time.monotonic() - start
+                            status = resp.status
+                            if status in allow_statuses:
+                                pass
+                            elif status in self.blocked_statuses:
+                                raise BlockedError(status, url)
+                            if status >= 400 and status not in allow_statuses:
+                                if status in self.retry_statuses:
+                                    raise RetryableError(f"HTTP {status}", status=status)
+                                raise FetchError(f"HTTP {status}")
+                            result = FetchResult(
+                                url=url,
+                                status=status,
+                                text=text,
+                                headers={k: str(v) for k, v in resp.headers.items()},
+                                proxy=proxy,
+                                elapsed=elapsed,
+                                final_url=str(resp.url),
+                            )
+                            if self.proxy_pool:
+                                await self.proxy_pool.report_success(proxy)
+                            return result
+
+                    try:
+                        return await _request_once(None)
+                    except (aiohttp.ClientConnectorCertificateError, ssl.SSLError):
+                        return await _request_once(False)
             except BlockedError as exc:
                 if self.proxy_pool:
                     await self.proxy_pool.report_failure(proxy)
                 raise RetryableError(str(exc), status=exc.status) from exc
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionResetError) as exc:
                 if self.proxy_pool:
                     await self.proxy_pool.report_failure(proxy)
                 raise exc
+
+        if not retry:
+            return await _do_request()
 
         try:
             return await async_retry(
                 _do_request,
                 self.retry_config,
                 label=url,
-                retry_exceptions=(aiohttp.ClientError, asyncio.TimeoutError, RetryableError),
+                retry_exceptions=(aiohttp.ClientError, asyncio.TimeoutError, ConnectionResetError, RetryableError),
             )
         except Exception:
             if self.use_cloudscraper:
@@ -200,7 +240,8 @@ class AsyncHttpClient:
             scraper = cloudscraper.create_scraper()
             req_headers = self.headers_factory.build(headers)
             start = time.monotonic()
-            resp = await asyncio.to_thread(scraper.get, url, headers=req_headers, timeout=self.timeout_seconds)
+            async with REQUEST_SEMAPHORE:
+                resp = await asyncio.to_thread(scraper.get, url, headers=req_headers, timeout=self.timeout_seconds)
             elapsed = time.monotonic() - start
             return FetchResult(
                 url=url,

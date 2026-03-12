@@ -27,19 +27,25 @@ export async function getAIInsights(params = {}) {
 }
 
 export async function getSearchSuggestions(query, limit = 8) {
-  if (!query || !query.trim()) {
-    return [];
-  }
   try {
     const response = await apiClient.get("/api/search/suggestions", {
       params: {
-        q: query.trim(),
+        q: (query || "").trim(),
         limit,
       },
     });
     return response.data?.suggestions || [];
   } catch {
     return [];
+  }
+}
+
+export async function getAvailableCategories(limit = 12) {
+  try {
+    const response = await apiClient.get("/api/categories", { params: { limit } });
+    return response.data || { categories: [], count: 0 };
+  } catch (error) {
+    throw new Error(normalizeError(error, "Unable to load categories"));
   }
 }
 
@@ -89,6 +95,29 @@ export async function searchProducts(query) {
     return response.data || { query: query.trim(), products: [], count: 0 };
   } catch (error) {
     throw new Error(normalizeError(error, "Search request failed"));
+  }
+}
+
+export async function getDeals(limit = 12) {
+  try {
+    const response = await apiClient.get("/api/deals", { params: { limit } });
+    return response.data || { deals: [], count: 0 };
+  } catch (error) {
+    throw new Error(normalizeError(error, "Failed to load deals"));
+  }
+}
+
+export async function getProductHistory(productId, days = 30, limit = 200) {
+  if (!productId) {
+    return { product_id: "", history: [] };
+  }
+  try {
+    const response = await apiClient.get(`/api/products/${productId}/history`, {
+      params: { days, limit },
+    });
+    return response.data || { product_id: productId, history: [] };
+  } catch (error) {
+    throw new Error(normalizeError(error, "Failed to load price history"));
   }
 }
 

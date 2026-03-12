@@ -235,6 +235,10 @@ def _build_summary(
     total = best.get("grand_total", 0)
     price = best.get("product_price", 0)
     dist = best.get("distance_km", 0)
+    delivery_fee = float(best.get("delivery_fee") or 0)
+    delivery_total = float(best.get("delivery_total") or 0)
+    in_person_total = best.get("in_person_total")
+    best_channel = str(best.get("best_channel") or "")
     n_stores = len(options)
 
     product_label = query or "your product"
@@ -252,6 +256,13 @@ def _build_summary(
         if duration_label != "0m":
             lines.append(f"- Travel time: {duration_label}")
     lines.append(f"- All‑in total cost: Rs. {total:,.0f}")
+    if delivery_fee > 0:
+        lines.append(f"- Delivery fee: Rs. {delivery_fee:,.0f} per item (total Rs. {delivery_total:,.0f}).")
+        if store_type != "online" and in_person_total is not None:
+            if best_channel == "delivery":
+                lines.append("- For one item, delivery is cheaper; for multiple items, visiting may save on delivery fees.")
+            elif best_channel == "in_person":
+                lines.append("- Visiting is cheaper for one item; delivery may cost more per product.")
 
     # Compare against cheapest and nearest options if they differ
     if best.get("branch_id") != cheapest.get("branch_id"):
@@ -286,6 +297,10 @@ def _build_best_option(best: dict) -> dict:
         "distance_km": best.get("distance_km", 0),
         "duration_min": best.get("duration_min", 0),
         "store_type": best.get("branch_type", "physical"),
+        "delivery_fee": best.get("delivery_fee", 0),
+        "delivery_total": best.get("delivery_total", 0),
+        "in_person_total": best.get("in_person_total", 0),
+        "best_channel": best.get("best_channel", ""),
     }
 
 
@@ -441,6 +456,10 @@ def _build_reasoning(
     store_type = str(best.get("branch_type", "")).lower()
     fuel_cost = best.get("fuel_cost", 0) or 0
     duration_label = format_duration(best.get("duration_min", 0))
+    delivery_fee = float(best.get("delivery_fee") or 0)
+    delivery_total = float(best.get("delivery_total") or 0)
+    in_person_total = best.get("in_person_total")
+    best_channel = str(best.get("best_channel") or "")
     travel_bits = [f"item Rs. {best_price:,.0f}", f"fuel Rs. {fuel_cost:,.0f}"]
     if store_type != "online" and duration_label != "0m":
         travel_bits.append(f"time {duration_label}")
@@ -449,7 +468,22 @@ def _build_reasoning(
         f"({', '.join(travel_bits)})."
     )
     if store_type == "online":
-        lines.append("- Product is available online; no travel cost applies (delivery fees not included).")
+        if delivery_fee > 0:
+            lines.append(
+                f"- Online delivery estimate: Rs. {delivery_fee:,.0f} per item "
+                f"(total Rs. {delivery_total:,.0f})."
+            )
+        lines.append("- Product is available online; no travel cost applies.")
+    else:
+        if delivery_fee > 0:
+            lines.append(
+                f"- Delivery estimate: Rs. {delivery_fee:,.0f} per item "
+                f"(total Rs. {delivery_total:,.0f}). In-person total is Rs. {float(in_person_total or 0):,.0f}."
+            )
+            if best_channel == "delivery":
+                lines.append("- For one item, delivery is cheaper; for multiple items, visiting can save on per-item delivery fees.")
+            elif best_channel == "in_person":
+                lines.append("- Visiting is cheaper for one item; delivery may cost more per product.")
 
     if best.get("branch_id") != cheapest.get("branch_id"):
         lines.append(
@@ -489,6 +523,18 @@ def _build_smart_tips(
             f"has it for Rs. {cheapest_online.get('product_price', 0):,.0f} with no travel cost. "
             f"Check delivery charges separately."
         )
+
+    delivery_fee = float(best.get("delivery_fee") or 0)
+    in_person_total = best.get("in_person_total")
+    fuel_cost = float(best.get("fuel_cost") or 0)
+    if delivery_fee > 0 and in_person_total is not None:
+        if fuel_cost > 0:
+            breakeven = int(fuel_cost // max(delivery_fee, 1)) + 1
+            tips.append(
+                f"🚚 **Delivery vs visit** — delivery is ~Rs. {delivery_fee:,.0f} per item. "
+                f"If you plan to buy {breakeven}+ items, visiting can save on per-item delivery fees "
+                f"(but costs time and travel)."
+            )
 
     # Tip: Multi-stop savings
     if len(options) > 3:

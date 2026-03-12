@@ -14,12 +14,13 @@ import time
 
 from maps.maptiler import get_maptiler_route
 from maps.routing import get_osrm_route
-from scraper.http_client import HttpClient, HttpClientConfig
 from utils.logger import get_logger
 
 from config import (
     AVG_SPEED_KMH,
     FUEL_COST_PER_KM,
+    DELIVERY_BASE_FEE,
+    DELIVERY_PER_KM,
     MAPTILER_API_KEY,
     MAPTILER_BASE_URL,
     MAPTILER_CONNECT_TIMEOUT_SECONDS,
@@ -187,15 +188,6 @@ def _osrm_distance(
     base_url = (OSRM_BASE_URL or "").strip().rstrip("/")
     if not base_url:
         return None
-    client = HttpClient(
-        config=HttpClientConfig(
-            timeout=(
-                max(10.0, float(OSRM_CONNECT_TIMEOUT_SECONDS)),
-                max(25.0, float(OSRM_READ_TIMEOUT_SECONDS)),
-            ),
-            rotate_user_agent=False,
-        )
-    )
     try:
         result = get_osrm_route(
             base_url,
@@ -203,7 +195,10 @@ def _osrm_distance(
             origin_lon,
             dest_lat,
             dest_lon,
-            client=client,
+            timeout=(
+                max(10.0, float(OSRM_CONNECT_TIMEOUT_SECONDS)),
+                max(25.0, float(OSRM_READ_TIMEOUT_SECONDS)),
+            ),
         )
         if result:
             _record_osrm_success()
@@ -226,15 +221,6 @@ def _maptiler_distance(
     profile = (MAPTILER_PROFILE or "driving").strip().lower()
     if not api_key or not base_url:
         return None
-    client = HttpClient(
-        config=HttpClientConfig(
-            timeout=(
-                max(10.0, float(MAPTILER_CONNECT_TIMEOUT_SECONDS)),
-                max(25.0, float(MAPTILER_READ_TIMEOUT_SECONDS)),
-            ),
-            rotate_user_agent=False,
-        )
-    )
     try:
         return get_maptiler_route(
             base_url,
@@ -244,7 +230,10 @@ def _maptiler_distance(
             origin_lon,
             dest_lat,
             dest_lon,
-            client=client,
+            timeout=(
+                max(10.0, float(MAPTILER_CONNECT_TIMEOUT_SECONDS)),
+                max(25.0, float(MAPTILER_READ_TIMEOUT_SECONDS)),
+            ),
         )
     except Exception as exc:
         logger.error("MapTiler error: %s", exc)
@@ -331,4 +320,23 @@ def full_trip_analysis(
         **cost,
         "product_price": product_price,
         "grand_total": round(product_price + cost["total_cost"], 2),
+    }
+
+
+def delivery_cost(distance_km: float, quantity: int = 1) -> dict:
+    """
+    Estimate delivery cost.
+    Returns per_item_fee and total_fee for quantity.
+    """
+    try:
+        km = float(distance_km)
+    except (TypeError, ValueError):
+        km = 0.0
+    qty = max(1, int(quantity or 1))
+    per_item = round(float(DELIVERY_BASE_FEE) + (km * float(DELIVERY_PER_KM)), 2)
+    total = round(per_item * qty, 2)
+    return {
+        "per_item_fee": per_item,
+        "total_fee": total,
+        "quantity": qty,
     }

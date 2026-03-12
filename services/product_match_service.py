@@ -1,29 +1,14 @@
-"""Product model matching and cross-store price unification service."""
+"""Deterministic product matching and cross-store price unification service."""
 from __future__ import annotations
 
-import json
 import logging
-import os
 import re
+import hashlib
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from statistics import mean
 
-import requests
-
 logger = logging.getLogger(__name__)
-
-# Fast defaults to avoid slowing down request paths.
-_AI_MODEL = os.environ.get(
-    "PRODUCT_MATCH_AI_MODEL",
-    os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
-)
-_AI_CONNECT_TIMEOUT = float(os.environ.get("PRODUCT_MATCH_AI_CONNECT_TIMEOUT_SECONDS", "0.7"))
-_AI_READ_TIMEOUT = float(os.environ.get("PRODUCT_MATCH_AI_READ_TIMEOUT_SECONDS", "1.5"))
-_AI_MAX_CHECKS = int(os.environ.get("PRODUCT_MATCH_MAX_AI_CHECKS", "20"))
-_AI_ENABLED = os.environ.get("PRODUCT_MATCH_USE_AI", "true").strip().lower() in {"1", "true", "yes", "on"}
-
-_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 _BRAND_ALIASES = {
     "apple": {"apple", "iphone"},
@@ -222,6 +207,23 @@ def _parse_product(index: int, product: dict) -> ParsedProduct:
     )
 
 
+def normalize_product_name(name: str) -> str:
+    """Public helper to normalize a raw product name deterministically."""
+    return _normalize_text(str(name or ""))
+
+
+def extract_brand_model(name: str) -> tuple[str | None, str | None, int | None]:
+    """Extract brand, model signature, and storage size (GB) from a product name."""
+    normalized_name = _normalize_text(str(name or ""))
+    tokens = _tokenize(normalized_name)
+    brand = _extract_brand(tokens)
+    storage_gb = _extract_storage_gb(normalized_name)
+    model_tokens = _normalize_model_tokens(tokens, brand, storage_gb)
+    signature = _model_signature(model_tokens)
+    model = signature if signature != "unknown" else None
+    return brand, model, storage_gb
+
+
 def _token_jaccard(left: list[str], right: list[str]) -> float:
     left_set = set(left)
     right_set = set(right)
@@ -290,77 +292,39 @@ def _extract_price(value) -> float | None:
     return numeric if numeric > 0 else None
 
 
-def _pair_key(a: ParsedProduct, b: ParsedProduct) -> tuple[str, str, str, str]:
-    left = f"{a.brand or 'na'}|{a.model_signature}|{a.storage_gb or 'na'}"
-    right = f"{b.brand or 'na'}|{b.model_signature}|{b.storage_gb or 'na'}"
-    return (left, right, a.normalized_name, b.normalized_name) if left <= right else (right, left, b.normalized_name, a.normalized_name)
-
-
-def _ai_similarity_check(a: ParsedProduct, b: ParsedProduct) -> tuple[bool, float] | None:
-    if not _AI_ENABLED:
-        return None
-
-    api_key = os.environ.get("GROQ_API_KEY", "").strip()
-    if not api_key:
-        return None
-
-    prompt = (
-        "Decide if these two product listings are the same exact model variant for price comparison. "
-        "Consider brand, model line, storage, and variant terms like pro/max/ultra/plus/mini. "
-        "Return strict JSON only: {\"same_model\": true/false, \"confidence\": 0..1}.\n\n"
-        f"A: {a.raw_name}\n"
-        f"A extracted: brand={a.brand}, model={a.model_signature}, storage_gb={a.storage_gb}\n\n"
-        f"B: {b.raw_name}\n"
-        f"B extracted: brand={b.brand}, model={b.model_signature}, storage_gb={b.storage_gb}"
-    )
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": _AI_MODEL,
-        "messages": [
-            {"role": "system", "content": "You are a strict product entity matcher."},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0,
-        "max_tokens": 48,
-        "response_format": {"type": "json_object"},
-    }
-
-    try:
-        response = requests.post(
-            _GROQ_URL,
-            headers=headers,
-            json=payload,
-            timeout=(max(0.2, _AI_CONNECT_TIMEOUT), max(0.3, _AI_READ_TIMEOUT)),
-        )
-        response.raise_for_status()
-
-        content = (response.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
-        data = json.loads(content)
-        same_model = bool(data.get("same_model"))
-        confidence = float(data.get("confidence") or 0)
-        return same_model, max(0.0, min(1.0, confidence))
-    except Exception as exc:
-        logger.debug("AI similarity check failed: %s", exc)
-        return None
-
-
-def _should_ai_check(score: float) -> bool:
-    return 0.62 <= score < 0.84
-
-
 def _product_store_name(raw: dict) -> str:
     return str(raw.get("source_store") or raw.get("store") or raw.get("branch_name") or "unknown_store")
 
 
 def _group_model_id(brand: str | None, signature: str, storage_gb: int | None) -> str:
-    safe_brand = (brand or "unknown").strip().lower().replace(" ", "_")
-    safe_sig = re.sub(r"[^a-z0-9]+", "_", (signature or "unknown").lower()).strip("_") or "unknown"
-    safe_storage = f"{storage_gb}gb" if storage_gb else "nostorage"
-    return f"{safe_brand}_{safe_sig}_{safe_storage}"
+    base = f"{brand or 'unknown'}|{signature or 'unknown'}|{storage_gb or 'na'}"
+    digest = hashlib.sha1(base.encode("utf-8")).hexdigest()[:12]
+    slug = re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_") or "unknown"
+    if len(slug) > 48:
+        slug = slug[:48].rstrip("_")
+    return f"{slug}_{digest}"
+
+
+def compute_product_identity(name: str) -> dict[str, str | int | None]:
+    """
+    Compute deterministic identity fields for a product name.
+    Returns product_id, brand, model, storage_gb, normalized_name.
+    """
+    normalized = _normalize_text(str(name or ""))
+    tokens = _tokenize(normalized)
+    brand = _extract_brand(tokens)
+    storage_gb = _extract_storage_gb(normalized)
+    model_tokens = _normalize_model_tokens(tokens, brand, storage_gb)
+    signature = _model_signature(model_tokens)
+    model = signature if signature != "unknown" else None
+    product_id = _group_model_id(brand, signature, storage_gb)
+    return {
+        "product_id": product_id,
+        "brand": brand,
+        "model": model,
+        "storage_gb": storage_gb,
+        "normalized_name": normalized,
+    }
 
 
 def _best_group_parse(members: list[ParsedProduct]) -> ParsedProduct:
@@ -457,9 +421,6 @@ def match_products(product_list: list[dict]) -> list[dict]:
     groups: list[list[ParsedProduct]] = []
     bucket_to_group_ids: dict[str, set[int]] = {}
 
-    ai_cache: dict[tuple[str, str, str, str], tuple[bool, float]] = {}
-    ai_checks_used = 0
-
     for parsed in parsed_products:
         head_tokens = parsed.model_tokens[:2] if parsed.model_tokens else ["unknown"]
         storage_key = str(parsed.storage_gb) if parsed.storage_gb is not None else "na"
@@ -485,18 +446,6 @@ def match_products(product_list: list[dict]) -> list[dict]:
                 continue
 
             matched = certain
-            if not matched and _should_ai_check(score):
-                pair_key = _pair_key(parsed, representative)
-                ai_result = ai_cache.get(pair_key)
-
-                if ai_result is None and ai_checks_used < _AI_MAX_CHECKS:
-                    ai_result = _ai_similarity_check(parsed, representative)
-                    if ai_result is not None:
-                        ai_cache[pair_key] = ai_result
-                    ai_checks_used += 1
-
-                if ai_result is not None:
-                    matched = ai_result[0] and ai_result[1] >= 0.65
 
             if matched and score > best_score:
                 best_score = score

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from urllib.parse import urljoin
 from dataclasses import dataclass
 
 from crawler.scheduler import CrawlTask, Scheduler
@@ -80,6 +81,16 @@ class AsyncCrawler:
             await self.scheduler.enqueue(
                 CrawlTask(url=seed_url, task_type="seed", domain=_domain_from_url(seed_url))
             )
+            base = seed_url if seed_url.endswith("/") else f"{seed_url}/"
+            for path, task_type in (
+                ("sitemap.xml", "sitemap"),
+                ("products", "listing"),
+                ("collections", "listing"),
+                ("shop", "listing"),
+            ):
+                await self.scheduler.enqueue(
+                    CrawlTask(url=urljoin(base, path), task_type=task_type, domain=_domain_from_url(seed_url), depth=1)
+                )
 
         worker_config = WorkerConfig(
             max_list_pages=self.settings.max_list_pages,

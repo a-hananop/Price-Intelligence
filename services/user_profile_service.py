@@ -12,7 +12,7 @@ from collections import Counter, defaultdict, deque
 from statistics import mean
 from typing import Any
 
-from scrapers import fetch_category
+from services.product_data_service import fetch_products
 
 _SEARCH_HISTORY_MAX = 80
 _VIEW_HISTORY_MAX = 160
@@ -228,10 +228,10 @@ def _cached_fetch(query: str) -> list[dict]:
         if entry and entry[0] >= now:
             return list(entry[1])
 
-    products = fetch_category("electronics", 1, query=key or None, verbose=False) or []
+    products = fetch_products(category="electronics", query=key or None, limit=200, verbose=False) or []
 
     if not products and key:
-        products = fetch_category("electronics", 1, query=None, verbose=False) or []
+        products = fetch_products(category="electronics", query=None, limit=200, verbose=False) or []
 
     with _FETCH_LOCK:
         if len(_fetch_cache) >= _FETCH_CACHE_MAX:
@@ -367,4 +367,3 @@ def generate_recommendations(user_id: str) -> dict[str, Any]:
         "recommended_products": recommended_products,
         "reason": reason,
     }
-

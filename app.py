@@ -9,10 +9,12 @@ from __future__ import annotations
 from dotenv import load_dotenv
 load_dotenv()
 
+import asyncio
 import os
 import re
 import threading
 import time
+import uuid
 from collections import Counter
 from typing import Any
 
@@ -34,7 +36,7 @@ from config import (
     PHYSICAL_STORES,
     ONLINE_STORES,
 )
-from scrapers import fetch_category
+from services.product_data_service import fetch_products, refresh_cache
 from services.prediction_service import rank_branches
 from services.decision_service import recommend
 
@@ -50,6 +52,9 @@ def cors_headers(response):
 # ─── In-memory product cache  ─────────────────────────────────────────────────
 _cache: dict[str, list[dict]] = {}
 _cache_lock = threading.Lock()
+
+_crawl_jobs: dict[str, dict[str, Any]] = {}
+_crawl_lock = threading.Lock()
 
 _STORE_FILTERS = {"all", "physical", "online"}
 _NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
@@ -89,6 +94,9 @@ _IP_GEO_PROVIDERS = [
 _AI_INSIGHTS_CACHE_TTL_SECONDS = 120
 _AI_INSIGHTS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _AI_INSIGHTS_CACHE_LOCK = threading.Lock()
+_CATEGORY_CACHE_TTL_SECONDS = int(os.environ.get("CATEGORY_CACHE_TTL_SECONDS", "180"))
+_CATEGORY_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {"categories": (0.0, [])}
+_CATEGORY_CACHE_LOCK = threading.Lock()
 _DEFAULT_INSIGHTS_LAT = 33.6844
 _DEFAULT_INSIGHTS_LON = 73.0479
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -104,6 +112,10 @@ _CATEGORY_HINTS = {
     "headphone": {"headphone", "headphones", "earbuds", "airpods", "buds"},
     "smartwatch": {"watch", "smartwatch", "wearable"},
     "console": {"console", "playstation", "ps5", "xbox"},
+    "ac": {"ac", "aircon", "airconditioner", "inverter", "split", "ton"},
+    "paints": {"paint", "paints", "emulsion", "primer", "enamel", "weathercoat", "weather", "coating"},
+    "cars": {"car", "sedan", "suv", "hatchback", "crossover", "toyota", "honda", "suzuki", "kia", "hyundai", "changan"},
+    "bikes": {"bike", "bikes", "motorcycle", "yamaha", "bajaj", "cd70", "cg125", "125cc"},
 }
 _CATEGORY_ALIASES = {
     "phone": "mobile",
@@ -113,6 +125,11 @@ _CATEGORY_ALIASES = {
     "television": "tv",
     "notebook": "laptop",
     "watch": "smartwatch",
+    "air conditioner": "ac",
+    "airconditioner": "ac",
+    "aircon": "ac",
+    "motorbike": "bikes",
+    "motorcycle": "bikes",
     "paint": "paints",
     "paints": "paints",
 }
@@ -229,17 +246,119 @@ def _get_products(category: str = "electronics", max_pages: int = 2, query: str 
     category_key = (category or "electronics").strip().lower()
     query_key = " ".join((query or "").strip().lower().split())
     cache_key = f"{category_key}|p{max_pages}|{query_key or 'all'}"
+    per_page = int(os.environ.get("PRODUCTS_PER_PAGE", "200"))
+    limit = max(1, max_pages) * per_page
     with _cache_lock:
         if cache_key not in _cache:
-            results = fetch_category(category_key, max_pages, query=query)
+            results = fetch_products(category=category_key, query=query, limit=limit)
             # if query-specific scrape returned nothing, try broad fetch
             if (not results or len(results) == 0) and query:
                 try:
-                    results = fetch_category(category_key, max_pages, query=None)
+                    results = fetch_products(category=category_key, query=None, limit=limit)
+                except Exception:
+                    pass
+            # if category-specific fetch is still empty, broaden to electronics
+            if (not results or len(results) == 0) and category_key != "electronics":
+                try:
+                    results = fetch_products(category="electronics", query=query or None, limit=limit)
                 except Exception:
                     pass
             _cache[cache_key] = results
         return _cache[cache_key]
+
+
+def _load_products_snapshot(limit: int = 400) -> list[dict]:
+    dsn = os.getenv("POSTGRES_DSN", "")
+    if not dsn:
+        return []
+    try:
+        import psycopg2  # type: ignore
+    except Exception:
+        return []
+    conn = None
+    try:
+        conn = psycopg2.connect(dsn)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COALESCE(product_name, product) AS product_name,
+                    product_id,
+                    price,
+                    COALESCE(store_name, store) AS store_name,
+                    store_domain,
+                    category
+                FROM products
+                WHERE COALESCE(product_name, product) <> ''
+                ORDER BY crawled_at DESC
+                LIMIT %s
+                """,
+                (max(1, min(int(limit or 400), 800)),),
+            )
+            rows = cur.fetchall()
+        return [
+            {
+                "product": row[0],
+                "product_id": row[1],
+                "price": row[2],
+                "source_store": row[3],
+                "store_domain": row[4],
+                "category": row[5],
+                "rating": 0,
+                "reviews": 0,
+            }
+            for row in rows
+        ]
+    except Exception:
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+
+def _run_crawl_job(job_id: str, payload: dict) -> None:
+    with _crawl_lock:
+        _crawl_jobs[job_id]["status"] = "running"
+        _crawl_jobs[job_id]["started_at"] = time.time()
+
+    try:
+        import run_crawler
+
+        seed_domains = payload.get("seed_domains") or []
+        if isinstance(seed_domains, str):
+            seed_domains = [s.strip() for s in seed_domains.split(",") if s.strip()]
+        if not isinstance(seed_domains, list):
+            seed_domains = []
+
+        asyncio.run(run_crawler.run(seed_domains=seed_domains or None))
+        status = "completed"
+        error = None
+    except Exception as exc:
+        status = "failed"
+        error = str(exc)
+
+    with _crawl_lock:
+        _crawl_jobs[job_id]["status"] = status
+        _crawl_jobs[job_id]["finished_at"] = time.time()
+        if error:
+            _crawl_jobs[job_id]["error"] = error
+
+
+def _enqueue_crawl(payload: dict) -> dict:
+    job_id = uuid.uuid4().hex
+    job = {
+        "job_id": job_id,
+        "status": "queued",
+        "created_at": time.time(),
+        "started_at": None,
+        "finished_at": None,
+    }
+    with _crawl_lock:
+        _crawl_jobs[job_id] = job
+
+    thread = threading.Thread(target=_run_crawl_job, args=(job_id, payload), daemon=True)
+    thread.start()
+    return job
 
 
 def _safe_float(value: Any) -> float | None:
@@ -479,6 +598,46 @@ def _popular_products_for_suggestions(max_items: int = 300) -> list[dict]:
     return items
 
 
+def _get_available_categories(max_items: int = 5000) -> list[dict[str, Any]]:
+    now = time.time()
+    with _CATEGORY_CACHE_LOCK:
+        cached_at, cached_items = _CATEGORY_CACHE.get("categories", (0.0, []))
+        if cached_at > now and cached_items:
+            return list(cached_items)
+
+    try:
+        items = fetch_products(category="electronics", query=None, limit=max_items, verbose=False)
+    except Exception:
+        items = []
+
+    counts: Counter[str] = Counter()
+    for product in items:
+        name = str(product.get("product") or product.get("name") or "").strip()
+        if not name:
+            continue
+        category = _infer_product_category(name)
+        if category:
+            counts[category] += 1
+
+    # Drop empty and keep only categories with coverage
+    categories: list[dict[str, Any]] = []
+    for key, count in counts.most_common():
+        if count <= 0:
+            continue
+        categories.append(
+            {
+                "key": key,
+                "label": _category_display_name(key),
+                "count": count,
+            }
+        )
+
+    with _CATEGORY_CACHE_LOCK:
+        _CATEGORY_CACHE["categories"] = (now + _CATEGORY_CACHE_TTL_SECONDS, categories)
+
+    return categories
+
+
 def _resolve_user_id(payload: dict[str, Any] | None = None) -> str:
     data = payload or {}
     candidates = [
@@ -523,6 +682,9 @@ def _query_to_scraper_terms(
             if budget_value is not None and budget_value > 0:
                 inferred_budget = budget_value
 
+        if _is_category_only_query(query_text, filters):
+            return None, filters, inferred_budget
+
         semantic_query = _build_scraper_query(query_text, filters)
         return semantic_query or query_text, filters, inferred_budget
 
@@ -534,6 +696,29 @@ def _normalize_label(value: str | None, aliases: dict[str, str]) -> str | None:
         return None
     text = " ".join(str(value).strip().lower().split())
     return aliases.get(text, text) or None
+
+
+def _is_category_only_query(query_text: str, filters: dict | None) -> bool:
+    cleaned = _strip_location_phrases(query_text).strip().lower()
+    if not cleaned:
+        return False
+    normalized = _normalize_label(cleaned, _CATEGORY_ALIASES) or cleaned
+    category = _normalize_label(filters.get("category"), _CATEGORY_ALIASES) if filters else None
+    if category and normalized == category:
+        return True
+    if normalized in _CATEGORY_HINTS:
+        return True
+    terms = _query_relevance_terms(cleaned)
+    if not terms:
+        return False
+    if category:
+        allowed = set(_CATEGORY_HINTS.get(category, set()))
+        allowed.add(category)
+        expanded: set[str] = set()
+        for term in allowed:
+            expanded.update(_term_variants(term))
+        return terms.issubset(expanded)
+    return False
 
 
 def _strip_location_phrases(text: str | None) -> str:
@@ -738,6 +923,11 @@ def _filter_relevant_products(
     semantic_terms = _semantic_terms(filters)
     category = _normalize_label(filters.get("category"), _CATEGORY_ALIASES) if filters else None
 
+    if _is_category_only_query(query_text, filters):
+        if category:
+            return _filter_products_by_category(products, category)
+        return list(products)
+
     if not query_terms and not semantic_terms and not category:
         return []
 
@@ -858,6 +1048,8 @@ def _category_display_name(category: str) -> str:
         return "Electronics"
     if label == "tv":
         return "TV"
+    if label == "ac":
+        return "AC"
     return label.replace("_", " ").title()
 
 
@@ -890,7 +1082,7 @@ def _fallback_category_products(
     max_items: int = 8,
 ) -> tuple[str, list[dict]]:
     category = _guess_query_category(query, filters)
-    products = _get_products("electronics", max_pages=1, query=None)
+    products = _load_products_snapshot(limit=450)
     products = _filter_products_by_category(products, category)
     if budget_value is not None:
         products = _apply_budget_filter(products, budget_value)
@@ -898,38 +1090,6 @@ def _fallback_category_products(
         return category, []
     ranked = _rank_products(products, "", {"category": category})
     return category, ranked[:max_items]
-
-
-def _wiki_suggestions(query: str, limit: int = 4) -> list[str]:
-    query = str(query or "").strip()
-    if len(query) < 2:
-        return []
-    try:
-        response = requests.get(
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "opensearch",
-                "search": query,
-                "limit": max(1, min(8, limit)),
-                "namespace": 0,
-                "format": "json",
-            },
-            headers={"User-Agent": "price-intelligence/1.0 (wiki-suggest)"},
-            timeout=(0.8, 1.6),
-        )
-        response.raise_for_status()
-        payload = response.json() or []
-        titles = payload[1] if isinstance(payload, list) and len(payload) > 1 else []
-        if not isinstance(titles, list):
-            return []
-        cleaned = []
-        for title in titles:
-            label = str(title).strip()
-            if label and len(label) <= 80:
-                cleaned.append(label)
-        return cleaned
-    except Exception:
-        return []
 
 
 def _build_search_suggestions(query: str, category: str | None, limit: int = 7) -> list[str]:
@@ -940,37 +1100,21 @@ def _build_search_suggestions(query: str, category: str | None, limit: int = 7) 
 
     suggestions: list[str] = []
     if generate_search_suggestions:
-        popular = _popular_products_for_suggestions(max_items=350)
+        popular = _popular_products_for_suggestions(max_items=450)
         suggestions = generate_search_suggestions(query=query, popular_products=popular, limit=limit) or []
-
-    wiki = _wiki_suggestions(query, limit=4)
-    combined = []
-    seen = set()
-    for item in suggestions + wiki:
-        key = str(item).strip().lower()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        combined.append(str(item).strip())
-        if len(combined) >= limit:
-            break
 
     if category and category != "electronics":
         filtered = []
-        for item in combined:
+        for item in suggestions:
             if _infer_product_category(item) == category:
                 filtered.append(item)
-        combined = filtered or combined
+        suggestions = filtered or suggestions
 
-    return combined[:limit]
+    return suggestions[:limit]
 
 
 def _search_scope_message() -> str:
-    categories = [
-        _category_display_name(cat)
-        for cat in sorted(_CATEGORY_HINTS.keys())
-        if cat != "electronics"
-    ]
+    categories = [row["label"] for row in _get_available_categories() if row.get("key") != "electronics"]
     if not categories:
         return "This site focuses on electronics only."
     scope = ", ".join(categories)
@@ -1228,10 +1372,9 @@ def _avg(values: list[float]) -> float | None:
 
 
 def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, Any]:
-    from services.deal_detection_service import detect_deal
-    from services.price_history_service import get_trend
+    from services.product_match_service import compute_product_identity
 
-    products = _get_products("electronics", max_pages=1, query=None)
+    products = _load_products_snapshot(limit=450)
     if not products:
         return {
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1242,11 +1385,13 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
         }
 
     product_stats: dict[str, dict[str, Any]] = {}
-    for product in products[:600]:
+    for product in products[:400]:
         name = str(product.get("product") or product.get("name") or "").strip()
         if not name:
             continue
-        key = " ".join(name.lower().split())
+        identity = compute_product_identity(name)
+        product_id = str(product.get("product_id") or identity.get("product_id") or "").strip()
+        key = product_id or " ".join(name.lower().split())
         price = _extract_price(product.get("price"))
         reviews = _safe_float(product.get("reviews")) or 0.0
         rating = _safe_float(product.get("rating")) or 0.0
@@ -1255,6 +1400,7 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
         if key not in product_stats:
             product_stats[key] = {
                 "product": name,
+                "product_id": product_id,
                 "prices": [],
                 "ratings": [],
                 "reviews": [],
@@ -1275,27 +1421,6 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
         if store_name:
             row["stores"].add(store_name)
 
-    prediction_rows = rank_branches(
-        float(user_lat),
-        float(user_lon),
-        "electronics",
-        products,
-        budget=None,
-        priority="total_cost",
-    )
-
-    prediction_by_product: dict[str, dict[str, Any]] = {}
-    for row in prediction_rows:
-        product_name = str((row.get("best_product") or {}).get("product") or "").strip()
-        if not product_name:
-            continue
-        key = " ".join(product_name.lower().split())
-        prediction_by_product[key] = {
-            "price_prediction": str(row.get("price_prediction") or ""),
-            "confidence": int(row.get("confidence") or 0),
-            "reason": str(row.get("reason") or ""),
-        }
-
     ranked_keys = sorted(
         product_stats.keys(),
         key=lambda k: (
@@ -1306,7 +1431,6 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
     )
 
     trending_products: list[dict[str, Any]] = []
-    drops: list[dict[str, Any]] = []
     popular_categories_counter: Counter[str] = Counter()
 
     for key in ranked_keys[:140]:
@@ -1316,12 +1440,6 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
             continue
 
         product_name = row["product"]
-        trend = get_trend(key)
-        deal = detect_deal(key, avg_price)
-        prediction = prediction_by_product.get(key, {})
-
-        trend_direction = str(trend.get("direction") or "unknown")
-        trend_conf = int(round(float(trend.get("confidence") or 0) * 100))
         mention_count = int(row["mentions"])
         category = str(row["category"] or "electronics")
         stores_count = len(row["stores"])
@@ -1329,35 +1447,16 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
 
         trend_score = mention_count * 1.0
         trend_score += min(6.0, (avg_reviews / 80.0))
-        if trend_direction == "rising":
-            trend_score += 3.0
-        elif trend_direction == "stable":
-            trend_score += 1.0
-        elif trend_direction == "falling":
-            trend_score -= 1.0
-        if str(prediction.get("price_prediction")) == "likely increase":
-            trend_score += 1.5
-
         trending_products.append(
             {
                 "product": product_name,
-                "trend": trend_direction if trend_direction != "unknown" else "stable",
-                "confidence": max(35, trend_conf) if trend_conf else max(35, int(prediction.get("confidence") or 0)),
+                "trend": "stable",
+                "confidence": 35,
                 "avg_price": round(avg_price, 2),
                 "stores": stores_count,
                 "_score": round(trend_score, 4),
             }
         )
-
-        if deal.get("deal_detected"):
-            drops.append(
-                {
-                    "product": product_name,
-                    "current_price": round(avg_price, 2),
-                    "discount_percent": int(deal.get("discount_percent") or 0),
-                    "ai_message": str(deal.get("ai_message") or ""),
-                }
-            )
 
         popular_categories_counter[category] += mention_count
 
@@ -1367,35 +1466,6 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
     )[:6]
     for item in trending_products:
         item.pop("_score", None)
-
-    biggest_price_drops = sorted(
-        drops,
-        key=lambda row: (-int(row.get("discount_percent") or 0), row.get("current_price") or float("inf")),
-    )[:6]
-
-    best_deals_today: list[dict[str, Any]] = []
-    for row in prediction_rows:
-        if not row.get("deal_detected"):
-            continue
-        product_name = str((row.get("best_product") or {}).get("product") or "").strip()
-        if not product_name:
-            continue
-        best_deals_today.append(
-            {
-                "product": product_name,
-                "store": str((row.get("branch") or {}).get("name") or ""),
-                "price": round(float(row.get("product_price") or 0), 2),
-                "discount_percent": int(row.get("discount_percent") or 0),
-                "price_prediction": str(row.get("price_prediction") or "likely stable"),
-                "confidence": int(row.get("confidence") or 0),
-                "ai_message": str(row.get("ai_message") or ""),
-            }
-        )
-
-    best_deals_today = sorted(
-        best_deals_today,
-        key=lambda row: (-int(row.get("discount_percent") or 0), row.get("price") or float("inf")),
-    )[:6]
 
     popular_categories = [
         {
@@ -1408,8 +1478,8 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "trending_products": trending_products,
-        "biggest_price_drops": biggest_price_drops,
-        "best_deals_today": best_deals_today,
+        "biggest_price_drops": [],
+        "best_deals_today": [],
         "popular_categories": popular_categories,
     }
 
@@ -1421,13 +1491,18 @@ def index():
     return render_template("index.html")
 
 
-@app.route("/api/categories")
+@app.route("/api/categories", methods=["GET"])
 def api_categories():
-    return jsonify({
-        "categories": [
-            {"id": k, **v} for k, v in CATEGORY_META.items()
-        ]
-    })
+    limit = max(1, min(30, _safe_int(request.args.get("limit"), 12)))
+    try:
+        categories = _get_available_categories()
+        if limit:
+            categories = categories[:limit]
+        return jsonify({"categories": categories, "count": len(categories)})
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(exc)}), 500
 
 
 @app.route("/api/branches")
@@ -1673,11 +1748,20 @@ def api_scrape(category: str = "electronics"):
     try:
         with _cache_lock:
             _cache.clear()
+            refresh_cache()
             cache_key = f"electronics|p{pages}|all"
-            _cache[cache_key] = fetch_category("electronics", pages)
+            per_page = int(os.environ.get("PRODUCTS_PER_PAGE", "200"))
+            _cache[cache_key] = fetch_products(category="electronics", query=None, limit=pages * per_page)
         return jsonify({"status": "ok", "count": len(_cache[cache_key])})
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/crawl/start", methods=["POST"])
+def api_crawl_start():
+    payload = request.get_json(silent=True) or {}
+    job = _enqueue_crawl(payload)
+    return jsonify({"status": "started", "job_id": job.get("job_id")}), 202
 
 
 @app.route("/api/search/suggestions", methods=["GET"])
@@ -1728,99 +1812,66 @@ def search_products():
         except Exception:
             pass
 
-        from services.semantic_search_service import parse_user_query
+        from services.product_data_service import search_products as search_products_fast
 
-        # AI-first parse. If it fails, fallback to plain keyword search.
-        filters = parse_user_query(query)
-        search_mode = "semantic" if filters else "keyword"
+        limit = max(1, _safe_int(request.args.get("limit"), 50))
+        normalized_query = _normalize_label(query, _CATEGORY_ALIASES) or query.strip().lower()
+        if normalized_query in _CATEGORY_HINTS:
+            items = fetch_products(category=normalized_query, query=None, limit=limit, verbose=False)
+            results = [
+                {
+                    "product_name": item.get("product") or item.get("name"),
+                    "product": item.get("product") or item.get("name"),
+                    "price": item.get("price"),
+                    "currency": item.get("currency") or "PKR",
+                    "store": item.get("store") or item.get("store_name") or item.get("source_store"),
+                    "product_url": item.get("url") or item.get("product_url"),
+                    "url": item.get("url") or item.get("product_url"),
+                    "rating": item.get("rating") or 0,
+                    "image": item.get("image") or "",
+                }
+                for item in items
+                if item.get("product") or item.get("name")
+            ]
+        else:
+            results = search_products_fast(query, limit=limit)
 
-        category = _normalize_label(filters.get("category"), _CATEGORY_ALIASES) if filters else None
-        if category:
-            filters["category"] = category
-        matched_brands = _extract_brand_matches(query)
-        if matched_brands:
-            if filters is None:
-                filters = {}
-            filters["brands"] = matched_brands
-
-        scraper_query = _build_scraper_query(query, filters)
-        scrape_cat = category or "electronics"
-        results = _get_products(scrape_cat, max_pages=1, query=scraper_query)
-
-        # Try a simpler semantic query before falling back to full raw keyword query.
-        if filters and not results and category:
-            # still search within same category, not force electronics
-            results = _get_products(scrape_cat, max_pages=1, query=category)
-            scraper_query = category
-
-        fallback_type = None
-        if not results:
-            results = _get_products(scrape_cat, max_pages=1, query=query)
-            fallback_type = "keyword_search"
-            search_mode = "keyword"
-
-        if filters:
-            results = _apply_budget_filter(results, filters.get("budget"))
-
-        ranked_results = _rank_products(results, query, filters)
-
-        if not ranked_results and results and matched_brands:
-            relaxed_query = _remove_brand_terms(query, matched_brands)
-            if not relaxed_query:
-                relaxed_query = category or "mobile"
-            ranked_results = _rank_products(results, relaxed_query, filters)
-            if ranked_results and not fallback_type:
-                fallback_type = "brand_fallback"
-
-        # if the initial ranking yielded nothing but we did receive raw
-        # products (often due to scrapers returning generic data when the
-        # query failed), retry with a relaxed match to avoid showing an
-        # empty page.  This ensures searches like "mobile phones" still
-        # return something even when no product name contains the exact
-        # phrase.
-        if not ranked_results and results:
-            ranked_results = _rank_products(results, "", filters)
-            if not fallback_type:
-                fallback_type = "loose_matching"
-
-        no_match = False
-        category_guess = None
-        suggestions: list[str] = []
-        category_products: list[dict] = []
-        if not ranked_results:
-            category_guess, category_products = _fallback_category_products(query, filters, _safe_float(filters.get("budget")) if filters else None)
-            if category_products:
-                ranked_results = category_products
-                fallback_type = fallback_type or "category_alternatives"
-                no_match = True
-            else:
-                no_match = True
-            suggestions = _build_search_suggestions(query, category_guess)
-
-        payload = {
-            "query": query,
-            "count": len(ranked_results),
-            "products": ranked_results,
-            "search_mode": search_mode,
-            "scraper_query": scraper_query,
-        }
-        if filters:
-            payload["semantic_filters"] = filters
-        if fallback_type:
-            payload["fallback"] = fallback_type
-        if no_match:
-            payload["no_match"] = True
-            payload["category"] = category_guess
-            payload["category_label"] = _category_display_name(category_guess)
-            payload["suggestions"] = suggestions
-            payload["scope"] = _search_scope_message()
-            if category_products:
-                payload["category_products"] = category_products[:6]
-        return jsonify(payload)
+        return jsonify(
+            {
+                "query": query,
+                "count": len(results),
+                "products": results,
+            }
+        )
     except Exception as e:
         import traceback
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/products/<product_id>/history", methods=["GET"])
+def api_product_history(product_id: str):
+    days = max(1, _safe_int(request.args.get("days"), 30))
+    limit = max(1, _safe_int(request.args.get("limit"), 1000))
+    try:
+        from services.price_history_service import get_product_history
+
+        history = get_product_history(product_id, days=days, limit=limit)
+        return jsonify({"product_id": product_id, "days": days, "history": history})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/deals", methods=["GET"])
+def api_deals():
+    limit = max(1, _safe_int(request.args.get("limit"), 20))
+    try:
+        from services.deal_detection_service import get_top_deals
+
+        deals = get_top_deals(limit=limit, days=30)
+        return jsonify({"count": len(deals), "deals": deals})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
 
 
 @app.route("/compare", methods=["POST"])
@@ -2066,6 +2117,7 @@ def api_intelligence():
             products = _filter_relevant_products(raw_products, relaxed_query, semantic_filters)
             if products:
                 fallback_type = "brand_fallback"
+                no_match = True
 
         if not products:
             # Prefer category-specific alternatives over loose matching for
@@ -2080,6 +2132,7 @@ def api_intelligence():
             if not products and raw_products and (not category_guess or category_guess == "electronics"):
                 products = raw_products
                 fallback_type = "loose_matching"
+                no_match = True
 
         if not products:
             category_guess, fallback_products = _fallback_category_products(query, semantic_filters, budget_value)
@@ -2090,6 +2143,8 @@ def api_intelligence():
             else:
                 no_match = True
 
+        search_results = list(products)[:400]
+
         ranked = rank_branches(
             user_lat,
             user_lon,
@@ -2099,6 +2154,31 @@ def api_intelligence():
             priority=priority,
         )
         ranked = _apply_store_filter(ranked, store_filter)
+        if not ranked:
+            if query:
+                track_search_history(user_id, query, budget=budget_value)
+            suggestions = _build_search_suggestions(query, category_guess)
+            return jsonify(
+                {
+                    "summary": "No product available for this search yet.",
+                    "best_option": None,
+                    "price_prediction": None,
+                    "savings_opportunity": None,
+                    "ai_reasoning": "No matching products found in the current catalog.",
+                    "smart_tips": ["Try a broader product name or a different model family."],
+                    "insights": {},
+                    "cost_breakdown": None,
+                    "recommendation": {"error": "No matching products found."},
+                    "user_id": user_id,
+                    "store_filter": store_filter,
+                    "search_mode": "semantic" if semantic_filters else "keyword",
+                    "no_match": True,
+                    "category": category_guess,
+                    "category_label": _category_display_name(category_guess),
+                    "suggestions": suggestions,
+                    "scope": _search_scope_message(),
+                }
+            )
         recommendation = recommend(ranked, priority=priority)
 
         if query:
@@ -2120,6 +2200,7 @@ def api_intelligence():
             "user_id": user_id,
             "store_filter": store_filter,
             "search_mode": "semantic" if semantic_filters else "keyword",
+            "search_results": search_results,
         }
         if fallback_type:
             response["fallback"] = fallback_type

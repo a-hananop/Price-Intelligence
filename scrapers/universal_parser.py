@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Any
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
@@ -127,7 +128,7 @@ def _extract_category(soup: BeautifulSoup) -> str:
 
 
 def _extract_location_info(html: str) -> tuple[str, str, str]:
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html or "", "lxml")
     candidates: list[str] = []
     for selector in ("address", "#contact", ".contact", "#footer", ".footer"):
         node = soup.select_one(selector)
@@ -152,8 +153,102 @@ def _extract_location_info(html: str) -> tuple[str, str, str]:
     return address.strip(), city, phones
 
 
+def _clean_title(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = " ".join(text.split())
+    cleaned = re.split(r"\s[|\\-–]\s", cleaned, maxsplit=1)[0]
+    cleaned = re.sub(r"\\bprice in pakistan.*$", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned
+
+
+def _iter_jsonld_nodes(data: Any) -> Iterable[dict]:
+    if isinstance(data, dict):
+        yield data
+        for value in data.values():
+            yield from _iter_jsonld_nodes(value)
+    elif isinstance(data, list):
+        for item in data:
+            yield from _iter_jsonld_nodes(item)
+
+
+def _coerce_price(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        return numeric if numeric > 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    return _normalize_price(text)
+
+
+def _extract_jsonld_price(soup: BeautifulSoup) -> tuple[float | None, str | None]:
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = script.string or script.get_text(" ", strip=True)
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+
+        for node in _iter_jsonld_nodes(payload):
+            if not isinstance(node, dict):
+                continue
+            node_type = str(node.get("@type") or "").lower()
+            offers = node.get("offers")
+            if offers is not None:
+                offers_list = offers if isinstance(offers, list) else [offers]
+                for offer in offers_list:
+                    if not isinstance(offer, dict):
+                        continue
+                    price = _coerce_price(offer.get("price"))
+                    if price is not None:
+                        currency = offer.get("priceCurrency") or offer.get("price_currency")
+                        return price, str(currency) if currency else None
+                    price_spec = offer.get("priceSpecification")
+                    if isinstance(price_spec, dict):
+                        price = _coerce_price(price_spec.get("price"))
+                        if price is not None:
+                            currency = price_spec.get("priceCurrency")
+                            return price, str(currency) if currency else None
+            if node_type in {"product", "offer"}:
+                price = _coerce_price(node.get("price"))
+                if price is not None:
+                    currency = node.get("priceCurrency") or node.get("price_currency")
+                    return price, str(currency) if currency else None
+                price_spec = node.get("priceSpecification")
+                if isinstance(price_spec, dict):
+                    price = _coerce_price(price_spec.get("price"))
+                    if price is not None:
+                        currency = price_spec.get("priceCurrency")
+                        return price, str(currency) if currency else None
+
+    return None, None
+
+
+def _extract_jsonld_name(soup: BeautifulSoup) -> str:
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = script.string or script.get_text(" ", strip=True)
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        for node in _iter_jsonld_nodes(payload):
+            if not isinstance(node, dict):
+                continue
+            node_type = str(node.get("@type") or "").lower()
+            if node_type == "product" and node.get("name"):
+                return str(node.get("name")).strip()
+    return ""
+
+
 def parse_product(html: str, url: str, store: str) -> ParsedProduct | None:
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html or "", "lxml")
 
     name = _extract_first_text(
         soup,
@@ -165,6 +260,20 @@ def parse_product(html: str, url: str, store: str) -> ParsedProduct | None:
         ],
     )
     if not name:
+        name = _extract_first_attr(
+            soup,
+            [
+                "meta[property='og:title']",
+                "meta[name='twitter:title']",
+                "meta[name='title']",
+            ],
+            "content",
+        )
+    if not name and soup.title and soup.title.string:
+        name = _clean_title(soup.title.string.strip())
+    if not name:
+        name = _extract_jsonld_name(soup)
+    if not name:
         return None
 
     price_text = _extract_first_text(
@@ -173,6 +282,7 @@ def parse_product(html: str, url: str, store: str) -> ParsedProduct | None:
             ".price",
             ".product-price",
             ".amount",
+            "meta[itemprop='price']",
             "[data-price]",
             "meta[property='product:price:amount']",
         ],
@@ -184,6 +294,13 @@ def parse_product(html: str, url: str, store: str) -> ParsedProduct | None:
     currency = _detect_currency(price_text or html)
     if not currency:
         currency = "PKR"
+
+    if price is None:
+        jsonld_price, jsonld_currency = _extract_jsonld_price(soup)
+        if jsonld_price is not None:
+            price = jsonld_price
+            if jsonld_currency:
+                currency = jsonld_currency
 
     image = _extract_first_attr(
         soup,
