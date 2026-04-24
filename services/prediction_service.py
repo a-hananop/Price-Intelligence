@@ -394,7 +394,13 @@ def rank_branches(
             product_price=best_price,
         )
         delivery_distance_km = trip.get("distance_km", 0)
-        delivery_info = delivery_cost(delivery_distance_km, quantity=1)
+        delivery_info = delivery_cost(
+            delivery_distance_km,
+            quantity=1,
+            category=best_product.get("category"),
+            product_name=best_product.get("product") or best_product.get("name"),
+            price=best_price,
+        )
         delivery_fee = delivery_info.get("per_item_fee", 0)
         delivery_total = round(best_price + float(delivery_fee or 0), 2)
 

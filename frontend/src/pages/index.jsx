@@ -51,6 +51,7 @@ const LocationMap = dynamic(() => import("../components/LocationMap"), {
 });
 
 const DEFAULT_LOCATION = { lat: 33.6844, lon: 73.0479 };
+const CATALOG_TOP_LIMIT = 60;
 const DEFAULT_NAV_STATE = {
   active: false,
   stepIndex: 0,
@@ -419,13 +420,14 @@ function RecCard({ title, item, color }) {
   const durationLabel = formatDuration(item.duration_min ?? item.duration ?? 0);
   const branchType = String(item.branch_type || "").toLowerCase();
   const deliveryFee = Number(item.delivery_fee ?? 0);
-  const availabilityLabel = branchType === "online"
-    ? "Delivery Available"
-    : deliveryFee > 0
-      ? "Physical + Delivery Available"
-      : branchType
-        ? `${branchType} only`
-        : "Availability N/A";
+  let availabilityLabel = "Availability N/A";
+  if (branchType === "online") {
+    availabilityLabel = "Delivery Available";
+  } else if (branchType) {
+    availabilityLabel = deliveryFee > 0 ? "Physical + Delivery Available" : `${branchType} only`;
+  } else if (deliveryFee > 0) {
+    availabilityLabel = "Delivery Available";
+  }
   return (
     <article className="glass-card rounded-2xl border border-white/12 p-4">
       <p className={`text-xs font-semibold uppercase tracking-[0.16em] ${color}`}>{title}</p>
@@ -725,6 +727,29 @@ export default function Home() {
     setNavState(DEFAULT_NAV_STATE);
   }, []);
 
+  const resolveUserLocation = useCallback(async () => {
+    if (window.isSecureContext && navigator?.geolocation) {
+      try {
+        const position = await getCurrentPosition({ enableHighAccuracy: true, timeout: 15000 });
+        return { lat: position.coords.latitude, lon: position.coords.longitude };
+      } catch (geoError) {
+        const fallbackLat = Number(location?.lat);
+        const fallbackLon = Number(location?.lon);
+        if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
+          return { lat: fallbackLat, lon: fallbackLon };
+        }
+        const msg = geoError?.message || "Location access failed. Enable location or set a manual location.";
+        throw new Error(msg);
+      }
+    }
+    const fallbackLat = Number(location?.lat);
+    const fallbackLon = Number(location?.lon);
+    if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
+      return { lat: fallbackLat, lon: fallbackLon };
+    }
+    throw new Error("Location access requires HTTPS or a manual location.");
+  }, [location]);
+
   const selectStoreForNavigation = useCallback(
     (target, { resetRoute = true } = {}) => {
       const normalized = normalizeStoreTarget(target);
@@ -747,10 +772,36 @@ export default function Home() {
     [resetNavigation],
   );
 
-  function handleShowMap(target) {
+  async function handleShowMap(target) {
     const selected = selectStoreForNavigation(target);
     if (!selected) return;
     setActiveView("map");
+    setRouteState({ loading: true, data: null, error: "" });
+    try {
+      const user = await resolveUserLocation();
+      setUserLocation(user);
+      const route = await getRoute({
+        start_lat: user.lat,
+        start_lon: user.lon,
+        end_lat: selected.lat,
+        end_lon: selected.lon,
+        alternatives: 3,
+      });
+      setRouteState({ loading: false, data: route, error: "" });
+      const steps = route?.steps || [];
+      const firstStep = steps[0];
+      setNavState({
+        ...DEFAULT_NAV_STATE,
+        instruction: formatStepInstruction(firstStep),
+        distanceM: Number(firstStep?.distance || 0),
+      });
+    } catch (err) {
+      setRouteState({
+        loading: false,
+        data: null,
+        error: err?.message || "Failed to load route.",
+      });
+    }
   }
 
 
@@ -767,37 +818,14 @@ export default function Home() {
       }
 
       try {
-        let user = null;
-        if (window.isSecureContext && navigator?.geolocation) {
-          try {
-            const position = await getCurrentPosition({ enableHighAccuracy: true, timeout: 15000 });
-            user = { lat: position.coords.latitude, lon: position.coords.longitude };
-          } catch (geoError) {
-            const fallbackLat = Number(location?.lat);
-            const fallbackLon = Number(location?.lon);
-            if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
-              user = { lat: fallbackLat, lon: fallbackLon };
-            } else {
-              const msg = geoError?.message || "Location access failed. Enable location or set a manual location.";
-              throw new Error(msg);
-            }
-          }
-        } else {
-          const fallbackLat = Number(location?.lat);
-          const fallbackLon = Number(location?.lon);
-          if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
-            user = { lat: fallbackLat, lon: fallbackLon };
-          } else {
-            throw new Error("Location access requires HTTPS or a manual location.");
-          }
-        }
-
+        const user = await resolveUserLocation();
         setUserLocation(user);
         const route = await getRoute({
           start_lat: user.lat,
           start_lon: user.lon,
           end_lat: selected.lat,
           end_lon: selected.lon,
+          alternatives: 3,
         });
         setRouteState({ loading: false, data: route, error: "" });
         const steps = route?.steps || [];
@@ -815,7 +843,7 @@ export default function Home() {
         });
       }
     },
-    [selectStoreForNavigation, location],
+    [selectStoreForNavigation, resolveUserLocation],
   );
 
   const recalculateRoute = useCallback(async (currentLocation) => {
@@ -828,6 +856,7 @@ export default function Home() {
         start_lon: currentLocation.lon,
         end_lat: destination.lat,
         end_lon: destination.lon,
+        alternatives: 3,
       });
       setRouteState({ loading: false, data: route, error: "" });
       const steps = route?.steps || [];
@@ -1115,7 +1144,22 @@ export default function Home() {
     if (catalog.loading || (!force && catalog.loaded)) return;
     setCatalog((p) => ({ ...p, loading: true, error: "" }));
     try {
-      const payload = await getProductsCatalog({ pages: 1 });
+      const lat = Number.isFinite(Number(userLocation?.lat))
+        ? Number(userLocation.lat)
+        : Number.isFinite(Number(location?.lat))
+          ? Number(location.lat)
+          : null;
+      const lon = Number.isFinite(Number(userLocation?.lon))
+        ? Number(userLocation.lon)
+        : Number.isFinite(Number(location?.lon))
+          ? Number(location.lon)
+          : null;
+      const params = { pages: 1, limit: CATALOG_TOP_LIMIT };
+      if (lat !== null && lon !== null) {
+        params.lat = lat;
+        params.lon = lon;
+      }
+      const payload = await getProductsCatalog(params);
       setCatalog({ loaded: true, loading: false, items: payload?.products || [], error: "" });
     } catch (err) {
       setCatalog((p) => ({ ...p, loaded: true, loading: false, error: err?.message || "Failed to load catalog" }));
@@ -1657,9 +1701,25 @@ export default function Home() {
 
           {activeView === "catalog" && (
             <section className="reveal-block space-y-4">
-              <div className="flex items-center justify-between"><h2 className="text-2xl font-bold text-white">All Products Catalog</h2><button onClick={() => loadCatalog(true)} className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-white/5 px-3 py-2 text-sm text-slate-200"><RefreshCcw className="h-4 w-4" />Refresh</button></div>
+              <div className="flex items-center justify-between"><h2 className="text-2xl font-bold text-white">Top Products Catalog</h2><button onClick={() => loadCatalog(true)} className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-white/5 px-3 py-2 text-sm text-slate-200"><RefreshCcw className="h-4 w-4" />Refresh</button></div>
               {catalog.error && <div className="rounded-xl border border-rose-300/30 bg-rose-400/10 px-3 py-2 text-sm text-rose-200">{catalog.error}</div>}
-              {catalog.loading ? <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">{[1, 2, 3, 4, 5, 6].map((i) => <div key={i} className="skeleton h-40 w-full rounded-2xl" />)}</div> : <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">{catalog.items.slice(0, 90).map((item, i) => <button key={`${item.product || "p"}-${i}`} type="button" onClick={() => openCatalogDetail(item)} className="glass-card rounded-2xl border border-white/10 p-4 text-left transition hover:border-cyan-300/40 hover:bg-white/5"><h3 className="line-clamp-2 text-sm font-bold text-white">{item.product || item.name}</h3><p className="mt-1 text-xs text-slate-300">{item.source_store || item.store || "Unknown store"}</p><p className="mt-2 text-base font-bold text-emerald-300">Rs. {num(item.price, 0).toLocaleString()}</p><p className="mt-1 text-xs text-slate-400">Rating: {num(item.rating, 0).toFixed(1)} | Reviews: {num(item.reviews, 0)}</p></button>)}</div>}
+              {catalog.loading ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {[1, 2, 3, 4, 5, 6].map((i) => <div key={i} className="skeleton h-40 w-full rounded-2xl" />)}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {catalog.items.map((item, i) => (
+                    <ProductCard
+                      key={`${item.product || item.name || "p"}-${i}`}
+                      item={item}
+                      index={i}
+                      onShowMap={handleShowMap}
+                      onSelect={openCatalogDetail}
+                    />
+                  ))}
+                </div>
+              )}
             </section>
           )}
 

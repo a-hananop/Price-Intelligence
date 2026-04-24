@@ -97,6 +97,7 @@ export async function fetchRouteFromMapTiler({
   apiKey,
   profile = "driving",
   baseUrl = "https://api.maptiler.com",
+  alternatives = 3,
 }) {
   if (!apiKey) {
     throw new Error("MapTiler API key is missing.");
@@ -105,7 +106,8 @@ export async function fetchRouteFromMapTiler({
     throw new Error("Missing start or destination coordinates.");
   }
   const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
-  const url = `${cleanBase}/route/v1/${profile}/${start.lon},${start.lat};${end.lon},${end.lat}?overview=full&steps=true&geometries=geojson&key=${apiKey}`;
+  const altParam = alternatives ? `&alternatives=${Math.min(Math.max(Number(alternatives) || 0, 1), 3)}` : "";
+  const url = `${cleanBase}/route/v1/${profile}/${start.lon},${start.lat};${end.lon},${end.lat}?overview=full&steps=true&geometries=geojson${altParam}&key=${apiKey}`;
   const response = await fetch(url);
   if (!response.ok) {
     throw new Error("MapTiler routing request failed.");
@@ -115,28 +117,32 @@ export async function fetchRouteFromMapTiler({
   if (!routes.length) {
     throw new Error("No route returned by MapTiler.");
   }
-  const route = routes[0] || {};
-  const geometry = route.geometry;
-  if (!geometry) {
+  const normalized = routes.map((route) => {
+    const geometry = route?.geometry;
+    if (!geometry) return null;
+    const steps = (route.legs?.[0]?.steps || []).map((step) => ({
+      distance: step.distance || 0,
+      duration: step.duration || 0,
+      name: step.name || "",
+      maneuver: {
+        type: step.maneuver?.type || "",
+        modifier: step.maneuver?.modifier || "",
+        location: step.maneuver?.location || [],
+      },
+    }));
+    return {
+      distance_km: Math.round(((route.distance || 0) / 1000) * 100) / 100,
+      duration_min: Math.round(((route.duration || 0) / 60) * 100) / 100,
+      geometry,
+      steps,
+    };
+  }).filter(Boolean);
+  if (!normalized.length) {
     throw new Error("Route geometry missing.");
   }
-  const steps = (route.legs?.[0]?.steps || []).map((step) => ({
-    distance: step.distance || 0,
-    duration: step.duration || 0,
-    name: step.name || "",
-    maneuver: {
-      type: step.maneuver?.type || "",
-      modifier: step.maneuver?.modifier || "",
-      location: step.maneuver?.location || [],
-    },
-  }));
-  return {
-    distance_km: Math.round(((route.distance || 0) / 1000) * 100) / 100,
-    duration_min: Math.round(((route.duration || 0) / 60) * 100) / 100,
-    geometry,
-    steps,
-    provider: "maptiler",
-  };
+  const primary = normalized[0];
+  primary.alternatives = normalized.slice(1, 1 + (alternatives ? Math.min(Math.max(Number(alternatives) || 0, 1), 3) : 0));
+  return { ...primary, provider: "maptiler" };
 }
 
 export async function fetchRouteFromOsrm({
@@ -144,12 +150,14 @@ export async function fetchRouteFromOsrm({
   end,
   profile = "driving",
   baseUrl = "https://router.project-osrm.org",
+  alternatives = 3,
 }) {
   if (!start || !end) {
     throw new Error("Missing start or destination coordinates.");
   }
   const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
-  const url = `${cleanBase}/route/v1/${profile}/${start.lon},${start.lat};${end.lon},${end.lat}?overview=full&steps=true&geometries=geojson`;
+  const altParam = alternatives ? `&alternatives=${Math.min(Math.max(Number(alternatives) || 0, 1), 3)}` : "";
+  const url = `${cleanBase}/route/v1/${profile}/${start.lon},${start.lat};${end.lon},${end.lat}?overview=full&steps=true&geometries=geojson${altParam}`;
   const response = await fetch(url);
   if (!response.ok) {
     throw new Error("OSRM routing request failed.");
@@ -159,26 +167,30 @@ export async function fetchRouteFromOsrm({
   if (!routes.length) {
     throw new Error("No route returned by OSRM.");
   }
-  const route = routes[0] || {};
-  const geometry = route.geometry;
-  if (!geometry) {
+  const normalized = routes.map((route) => {
+    const geometry = route?.geometry;
+    if (!geometry) return null;
+    const steps = (route.legs?.[0]?.steps || []).map((step) => ({
+      distance: step.distance || 0,
+      duration: step.duration || 0,
+      name: step.name || "",
+      maneuver: {
+        type: step.maneuver?.type || "",
+        modifier: step.maneuver?.modifier || "",
+        location: step.maneuver?.location || [],
+      },
+    }));
+    return {
+      distance_km: Math.round(((route.distance || 0) / 1000) * 100) / 100,
+      duration_min: Math.round(((route.duration || 0) / 60) * 100) / 100,
+      geometry,
+      steps,
+    };
+  }).filter(Boolean);
+  if (!normalized.length) {
     throw new Error("Route geometry missing.");
   }
-  const steps = (route.legs?.[0]?.steps || []).map((step) => ({
-    distance: step.distance || 0,
-    duration: step.duration || 0,
-    name: step.name || "",
-    maneuver: {
-      type: step.maneuver?.type || "",
-      modifier: step.maneuver?.modifier || "",
-      location: step.maneuver?.location || [],
-    },
-  }));
-  return {
-    distance_km: Math.round(((route.distance || 0) / 1000) * 100) / 100,
-    duration_min: Math.round(((route.duration || 0) / 60) * 100) / 100,
-    geometry,
-    steps,
-    provider: "osrm",
-  };
+  const primary = normalized[0];
+  primary.alternatives = normalized.slice(1, 1 + (alternatives ? Math.min(Math.max(Number(alternatives) || 0, 1), 3) : 0));
+  return { ...primary, provider: "osrm" };
 }

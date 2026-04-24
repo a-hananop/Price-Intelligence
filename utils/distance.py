@@ -23,6 +23,14 @@ from config import (
     DELIVERY_PER_KM,
     DELIVERY_MIN_FEE,
     DELIVERY_MAX_FEE,
+    DELIVERY_HEAVY_BASE_FEE,
+    DELIVERY_HEAVY_PER_KM,
+    DELIVERY_HEAVY_MIN_FEE,
+    DELIVERY_HEAVY_MAX_FEE,
+    DELIVERY_VEHICLE_BASE_FEE,
+    DELIVERY_VEHICLE_PER_KM,
+    DELIVERY_VEHICLE_MIN_FEE,
+    DELIVERY_VEHICLE_MAX_FEE,
     MAPTILER_API_KEY,
     MAPTILER_BASE_URL,
     MAPTILER_CONNECT_TIMEOUT_SECONDS,
@@ -46,6 +54,56 @@ _DISTANCE_CACHE_LOCK = threading.Lock()
 _OSRM_STATE_LOCK = threading.Lock()
 _OSRM_CONSECUTIVE_FAILURES = 0
 _OSRM_DISABLED_UNTIL = 0.0
+
+_DELIVERY_VEHICLE_CATEGORIES = {"cars", "car", "bikes", "bike", "motorcycle", "motorbike"}
+_DELIVERY_HEAVY_CATEGORIES = {"ac", "tv", "air conditioner", "airconditioner", "refrigerator", "fridge", "washer", "washing machine", "freezer", "oven", "paints", "paint"}
+_DELIVERY_VEHICLE_KEYWORDS = {
+    "car",
+    "cars",
+    "bike",
+    "bikes",
+    "motorcycle",
+    "motorbike",
+    "suv",
+    "sedan",
+    "hatchback",
+    "crossover",
+}
+_DELIVERY_VEHICLE_BRANDS = {
+    "honda",
+    "toyota",
+    "suzuki",
+    "kia",
+    "hyundai",
+    "alto",
+    "civic",
+    "corolla",
+    "mehran",
+    "cultus",
+    "swift",
+    "yaris",
+    "gli",
+    "fortuner",
+    "sportage",
+}
+_DELIVERY_HEAVY_KEYWORDS = {
+    "tv",
+    "television",
+    "oled",
+    "qled",
+    "ac",
+    "air conditioner",
+    "airconditioner",
+    "inverter ac",
+    "refrigerator",
+    "fridge",
+    "washing machine",
+    "washer",
+    "freezer",
+    "oven",
+    "paint",
+    "paints",
+}
 
 
 def _distance_cache_key(
@@ -325,7 +383,38 @@ def full_trip_analysis(
     }
 
 
-def delivery_cost(distance_km: float, quantity: int = 1) -> dict:
+def _delivery_tier(category: str | None, product_name: str | None, price: float | None) -> str:
+    cat = str(category or "").strip().lower()
+    name = str(product_name or "").strip().lower()
+    tokens = f"{cat} {name}".strip()
+
+    if cat in _DELIVERY_VEHICLE_CATEGORIES:
+        return "vehicle"
+    if any(word in tokens for word in _DELIVERY_VEHICLE_KEYWORDS):
+        return "vehicle"
+    if any(word in tokens for word in _DELIVERY_VEHICLE_BRANDS):
+        try:
+            price_value = float(price) if price is not None else None
+        except (TypeError, ValueError):
+            price_value = None
+        if price_value is not None and price_value >= 100_000:
+            return "vehicle"
+
+    if cat in _DELIVERY_HEAVY_CATEGORIES:
+        return "heavy"
+    if any(word in tokens for word in _DELIVERY_HEAVY_KEYWORDS):
+        return "heavy"
+    return "standard"
+
+
+def delivery_cost(
+    distance_km: float,
+    quantity: int = 1,
+    *,
+    category: str | None = None,
+    product_name: str | None = None,
+    price: float | None = None,
+) -> dict:
     """
     Estimate delivery cost.
     Returns per_item_fee and total_fee for quantity.
@@ -335,15 +424,35 @@ def delivery_cost(distance_km: float, quantity: int = 1) -> dict:
     except (TypeError, ValueError):
         km = 0.0
     qty = max(1, int(quantity or 1))
-    per_item = float(DELIVERY_BASE_FEE) + (km * float(DELIVERY_PER_KM))
-    if DELIVERY_MIN_FEE:
-        per_item = max(per_item, float(DELIVERY_MIN_FEE))
-    if DELIVERY_MAX_FEE:
-        per_item = min(per_item, float(DELIVERY_MAX_FEE))
+
+    tier = _delivery_tier(category, product_name, price)
+    if tier == "vehicle":
+        base_fee = float(DELIVERY_VEHICLE_BASE_FEE)
+        per_km = float(DELIVERY_VEHICLE_PER_KM)
+        min_fee = float(DELIVERY_VEHICLE_MIN_FEE)
+        max_fee = float(DELIVERY_VEHICLE_MAX_FEE)
+    elif tier == "heavy":
+        base_fee = float(DELIVERY_HEAVY_BASE_FEE)
+        per_km = float(DELIVERY_HEAVY_PER_KM)
+        min_fee = float(DELIVERY_HEAVY_MIN_FEE)
+        max_fee = float(DELIVERY_HEAVY_MAX_FEE)
+    else:
+        base_fee = float(DELIVERY_BASE_FEE)
+        per_km = float(DELIVERY_PER_KM)
+        min_fee = float(DELIVERY_MIN_FEE)
+        max_fee = float(DELIVERY_MAX_FEE)
+
+    per_item = base_fee + (km * per_km)
+    if min_fee:
+        per_item = max(per_item, min_fee)
+    if max_fee:
+        per_item = min(per_item, max_fee)
+
     per_item = round(per_item, 2)
     total = round(per_item * qty, 2)
     return {
         "per_item_fee": per_item,
         "total_fee": total,
         "quantity": qty,
+        "tier": tier,
     }

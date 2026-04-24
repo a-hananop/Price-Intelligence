@@ -36,6 +36,7 @@ from config import (
     PHYSICAL_STORES,
     ONLINE_STORES,
 )
+from utils.distance import full_trip_analysis, delivery_cost
 from services.product_data_service import fetch_products, refresh_cache
 from services.prediction_service import rank_branches
 from services.decision_service import recommend
@@ -378,6 +379,7 @@ def _fetch_route(
     end_lon: float,
     api_key: str | None,
     timeout: tuple[float, float],
+    alternatives: int = 0,
 ) -> dict | None:
     url = f"{base_url.rstrip('/')}/route/v1/{profile}/{start_lon},{start_lat};{end_lon},{end_lat}"
     params = {
@@ -385,6 +387,8 @@ def _fetch_route(
         "steps": "true",
         "geometries": "geojson",
     }
+    if alternatives:
+        params["alternatives"] = min(max(1, int(alternatives)), 3)
     if api_key:
         params["key"] = api_key
     headers = {"User-Agent": "price-intelligence/1.0 (routing)"}
@@ -396,35 +400,43 @@ def _fetch_route(
     if not routes:
         return None
 
-    route = routes[0] or {}
-    geometry = route.get("geometry")
-    if not geometry:
+    def normalize_route(route: dict) -> dict | None:
+        geometry = route.get("geometry")
+        if not geometry:
+            return None
+        legs = route.get("legs") or []
+        steps = legs[0].get("steps", []) if legs else []
+        steps_out = []
+        for step in steps:
+            maneuver = step.get("maneuver") or {}
+            steps_out.append({
+                "distance": step.get("distance", 0),
+                "duration": step.get("duration", 0),
+                "name": step.get("name", ""),
+                "maneuver": {
+                    "type": maneuver.get("type", ""),
+                    "modifier": maneuver.get("modifier", ""),
+                    "location": maneuver.get("location") or [],
+                },
+            })
+
+        distance_m = float(route.get("distance", 0.0) or 0.0)
+        duration_s = float(route.get("duration", 0.0) or 0.0)
+        return {
+            "distance_km": round(distance_m / 1000.0, 2),
+            "duration_min": round(duration_s / 60.0, 2),
+            "geometry": geometry,
+            "steps": steps_out,
+        }
+
+    normalized = [normalize_route(r or {}) for r in routes]
+    normalized = [r for r in normalized if r]
+    if not normalized:
         return None
-
-    legs = route.get("legs") or []
-    steps = legs[0].get("steps", []) if legs else []
-    steps_out = []
-    for step in steps:
-        maneuver = step.get("maneuver") or {}
-        steps_out.append({
-            "distance": step.get("distance", 0),
-            "duration": step.get("duration", 0),
-            "name": step.get("name", ""),
-            "maneuver": {
-                "type": maneuver.get("type", ""),
-                "modifier": maneuver.get("modifier", ""),
-                "location": maneuver.get("location") or [],
-            },
-        })
-
-    distance_m = float(route.get("distance", 0.0) or 0.0)
-    duration_s = float(route.get("duration", 0.0) or 0.0)
-    return {
-        "distance_km": round(distance_m / 1000.0, 2),
-        "duration_min": round(duration_s / 60.0, 2),
-        "geometry": geometry,
-        "steps": steps_out,
-    }
+    primary = normalized[0]
+    alternatives_out = normalized[1:1 + (min(max(1, int(alternatives)), 3) if alternatives else 0)]
+    primary["alternatives"] = alternatives_out
+    return primary
 
 
 def _get_route_data(
@@ -432,6 +444,7 @@ def _get_route_data(
     start_lon: float,
     end_lat: float,
     end_lon: float,
+    alternatives: int = 0,
 ) -> dict | None:
     profile = (MAPTILER_PROFILE or "driving").strip().lower()
     if MAPTILER_API_KEY and MAPTILER_BASE_URL:
@@ -449,6 +462,7 @@ def _get_route_data(
                 end_lon,
                 MAPTILER_API_KEY,
                 timeout,
+                alternatives=alternatives,
             )
             if route:
                 route["provider"] = "maptiler"
@@ -470,6 +484,7 @@ def _get_route_data(
             end_lon,
             None,
             timeout,
+            alternatives=alternatives,
         )
         if route:
             route["provider"] = "osrm"
@@ -696,6 +711,96 @@ def _normalize_label(value: str | None, aliases: dict[str, str]) -> str | None:
         return None
     text = " ".join(str(value).strip().lower().split())
     return aliases.get(text, text) or None
+
+
+def _resolve_store_meta(store_name: str | None) -> dict | None:
+    if not store_name:
+        return None
+    key = str(store_name).strip().lower()
+    if not key:
+        return None
+
+    for store in STORES:
+        name = str(store.get("name") or "").strip().lower()
+        url = str(store.get("url") or "").strip().lower()
+        if key == name or key in name or name in key:
+            return store
+        if url and (key in url or url in key):
+            return store
+    return None
+
+
+def _enrich_display_product(product: dict, user_lat: float, user_lon: float) -> dict:
+    row = dict(product or {})
+    store_name = (
+        row.get("source_store")
+        or row.get("store_name")
+        or row.get("store")
+        or row.get("store_domain")
+        or ""
+    )
+    store_meta = _resolve_store_meta(store_name)
+    price = _extract_price(row.get("price")) or 0
+
+    if store_meta:
+        row["branch_name"] = store_meta.get("name")
+        row["branch_type"] = store_meta.get("type")
+        row["lat"] = store_meta.get("lat")
+        row["lon"] = store_meta.get("lon")
+
+        trip = full_trip_analysis(
+            float(user_lat),
+            float(user_lon),
+            float(store_meta.get("lat") or 0),
+            float(store_meta.get("lon") or 0),
+            product_price=price,
+        )
+        delivery_info = delivery_cost(
+            trip.get("distance_km", 0),
+            quantity=1,
+            category=row.get("category"),
+            product_name=row.get("product") or row.get("name") or row.get("product_name"),
+            price=price,
+        )
+        delivery_fee = float(delivery_info.get("per_item_fee") or 0)
+        delivery_total = round(price + delivery_fee, 2)
+
+        branch_type = str(store_meta.get("type") or "").strip().lower()
+        if branch_type == "online":
+            trip["fuel_cost"] = 0
+            trip["time_cost"] = 0
+            trip["total_cost"] = 0
+            trip["duration_min"] = 0
+            trip["distance_km"] = 0
+            in_person_total = None
+            best_channel = "delivery"
+        else:
+            in_person_total = round(price + float(trip.get("fuel_cost") or 0), 2)
+            best_channel = "delivery" if delivery_total <= in_person_total else "in_person"
+
+        row["distance_km"] = trip.get("distance_km", 0)
+        row["duration_min"] = trip.get("duration_min", 0)
+        row["fuel_cost"] = trip.get("fuel_cost", 0)
+        row["time_cost"] = trip.get("time_cost", 0)
+        row["travel_cost"] = trip.get("total_cost", 0)
+        row["grand_total"] = delivery_total if best_channel == "delivery" else in_person_total
+        row["delivery_fee"] = delivery_fee
+        row["delivery_total"] = delivery_total
+        row["in_person_total"] = in_person_total
+        row["best_channel"] = best_channel
+    else:
+        delivery_info = delivery_cost(
+            0,
+            quantity=1,
+            category=row.get("category"),
+            product_name=row.get("product") or row.get("name") or row.get("product_name"),
+            price=price,
+        )
+        delivery_fee = float(delivery_info.get("per_item_fee") or 0)
+        row["delivery_fee"] = delivery_fee
+        row["delivery_total"] = round(price + delivery_fee, 2)
+
+    return row
 
 
 def _is_category_only_query(query_text: str, filters: dict | None) -> bool:
@@ -1169,6 +1274,55 @@ _CHAT_QUERY_STOPWORDS = {
     "paste",
     "recommend",
 }
+_GENERIC_CHAT_TERMS = {
+    "why",
+    "this",
+    "that",
+    "it",
+    "item",
+    "recommended",
+    "recommend",
+    "best",
+    "better",
+    "cheaper",
+    "cheapest",
+    "alternative",
+    "alternatives",
+    "option",
+    "options",
+    "online",
+    "available",
+    "availability",
+    "price",
+    "average",
+    "compare",
+    "comparison",
+    "reason",
+    "reasoning",
+    "explain",
+    "explanation",
+    "show",
+    "tell",
+    "me",
+    "was",
+    "is",
+    "are",
+    "does",
+    "do",
+    "should",
+    "could",
+    "would",
+    "please",
+    "any",
+    "find",
+    "match",
+    "near",
+    "nearest",
+    "closest",
+    "store",
+    "branch",
+    "location",
+}
 
 
 def _split_chat_context(text: str) -> tuple[str, str | None]:
@@ -1270,6 +1424,156 @@ def _compose_chat_message(
         return " ".join(primary) + "\n\n" + " ".join(secondary)
     if primary:
         return " ".join(primary)
+
+
+def _extract_recommended_product_from_context(context_hint: str | None) -> str | None:
+    if not context_hint:
+        return None
+    text = str(context_hint).strip()
+    if not text:
+        return None
+    # Typical format: "Recommended product is <product>."
+    marker = "recommended product is "
+    lowered = text.lower()
+    if marker in lowered:
+        start = lowered.find(marker) + len(marker)
+        product = text[start:].strip().strip(".")
+        # Remove trailing store/price fragments from context
+        product = product.split(" at ", 1)[0]
+        product = product.split(" for ", 1)[0]
+        product = product.split(" (", 1)[0]
+        product = product.strip()
+        return product or None
+    # Fallback: return the whole context line if it looks like a product name
+    return text if len(text) > 3 else None
+
+
+def _is_vague_chat_query(user_query: str) -> bool:
+    phrase = _extract_product_phrase(user_query)
+    if not phrase:
+        return True
+    tokens = _tokenize(phrase)
+    if not tokens:
+        return True
+    return tokens.issubset(_GENERIC_CHAT_TERMS)
+
+
+def _chat_intent(user_query: str) -> str | None:
+    text = str(user_query or "").strip().lower()
+    if not text:
+        return None
+    if "cheaper" in text or "less expensive" in text or "lower price" in text:
+        return "cheaper"
+    if "better" in text or "upgrade" in text or "higher" in text:
+        return "better"
+    if "alternative" in text or "other option" in text or "alternatives" in text:
+        return "alternative"
+    if "online" in text or "delivery" in text:
+        return "online"
+    if "average" in text or "market average" in text or "compare" in text:
+        return "average"
+    if "why" in text or "reason" in text or "recommended" in text:
+        return "why"
+    return None
+
+
+def _build_intent_response(
+    intent: str | None,
+    recommendation: dict,
+    intelligence: dict | None = None,
+) -> str | None:
+    if not intent:
+        return None
+
+    best = recommendation.get("best_overall") or {}
+    cheapest = recommendation.get("cheapest_item") or {}
+    weighted_best = None
+    try:
+        all_options = recommendation.get("all_options") or []
+        if all_options:
+            weighted_best = max(all_options, key=lambda x: x.get("selection_score", 0))
+    except Exception:
+        weighted_best = None
+    online_option = None
+    try:
+        all_options = recommendation.get("all_options") or []
+        for option in all_options:
+            if str(option.get("branch_type") or "").strip().lower() == "online":
+                online_option = option
+                break
+    except Exception:
+        online_option = None
+
+    def _fmt_option(option: dict) -> str | None:
+        if not option:
+            return None
+        product = str(option.get("product") or "").strip()
+        store = str(option.get("branch_name") or "").strip()
+        price = _safe_float(option.get("product_price"))
+        if not product:
+            return None
+        if price is not None and store:
+            return f"{product} (Rs. {price:,.0f} at {store})"
+        if store:
+            return f"{product} at {store}"
+        return product
+
+    best_line = _fmt_option(best)
+    cheapest_line = _fmt_option(cheapest)
+    weighted_line = _fmt_option(weighted_best or {})
+
+    if intent == "cheaper":
+        if cheapest_line and cheapest.get("branch_id") != best.get("branch_id"):
+            return f"A cheaper option is {cheapest_line}."
+        if best_line:
+            return "This is already the cheapest option available right now."
+        return None
+
+    if intent == "better":
+        if weighted_line and weighted_best and weighted_best.get("branch_id") != best.get("branch_id"):
+            return f"A better overall pick is {weighted_line}."
+        if best_line:
+            return "This is already the best overall option based on price, distance, and reliability."
+        return None
+
+    if intent == "alternative":
+        if cheapest_line and cheapest.get("branch_id") != best.get("branch_id"):
+            return f"You can consider {cheapest_line} as an alternative."
+        if weighted_line and weighted_best and weighted_best.get("branch_id") != best.get("branch_id"):
+            return f"You can consider {weighted_line} as an alternative."
+        if best_line:
+            return "This is currently the strongest option; no better alternatives were found."
+        return None
+
+    if intent == "online":
+        online_line = _fmt_option(online_option or {})
+        if online_line:
+            return f"Yes, an online option is {online_line}."
+        return "No online-only option was found for this product."
+
+    if intent == "average":
+        price_eval = (intelligence or {}).get("price_evaluation") or {}
+        explanation = str(price_eval.get("explanation") or "").strip()
+        if explanation:
+            return explanation
+        avg_price = price_eval.get("avg_market_price")
+        best_price = _safe_float(best.get("product_price"))
+        if avg_price and best_price:
+            return (
+                f"Average market price is around Rs. {float(avg_price):,.0f}. "
+                f"This option is Rs. {best_price:,.0f}."
+            )
+        return "I don't have enough price history to compare with the market average yet."
+
+    if intent == "why":
+        reason = str((intelligence or {}).get("ai_reasoning") or "").strip()
+        if not reason:
+            reason = str(recommendation.get("reason") or "").strip()
+        if reason:
+            return reason
+        return "It was selected based on price, distance, fuel cost, and store reliability."
+
+    return None
     return " ".join(secondary)
 
 
@@ -1371,13 +1675,58 @@ def _avg(values: list[float]) -> float | None:
     return sum(values) / len(values)
 
 
-def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, Any]:
+def _build_ai_insights_payload(
+    user_lat: float,
+    user_lon: float,
+    query: str | None = None,
+    category: str | None = None,
+) -> dict[str, Any]:
     from services.product_match_service import compute_product_identity
 
-    products = _load_products_snapshot(limit=450)
+    query_text = str(query or "").strip()
+    category_key = _normalize_label(str(category or "").strip(), _CATEGORY_ALIASES) if category else None
+
+    semantic_filters = None
+    if query_text:
+        try:
+            _, semantic_filters, _ = _query_to_scraper_terms(query_text, None)
+        except Exception:
+            semantic_filters = None
+
+    if semantic_filters is None:
+        semantic_filters = {}
+    if category_key:
+        semantic_filters["category"] = category_key
+
+    category_guess = _guess_query_category(query_text, semantic_filters) if query_text else category_key
+    if category_guess:
+        semantic_filters["category"] = category_guess
+
+    products = _load_products_snapshot(limit=500)
     if not products:
         return {
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "query": query_text,
+            "category": category_guess,
+            "trending_products": [],
+            "biggest_price_drops": [],
+            "best_deals_today": [],
+            "popular_categories": [],
+        }
+
+    if query_text:
+        products = _filter_relevant_products(products, query_text, semantic_filters)
+    elif category_guess:
+        products = _filter_products_by_category(products, category_guess)
+
+    if category_guess and category_guess != "electronics":
+        products = _filter_products_by_category(products, category_guess)
+
+    if not products:
+        return {
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "query": query_text,
+            "category": category_guess,
             "trending_products": [],
             "biggest_price_drops": [],
             "best_deals_today": [],
@@ -1477,6 +1826,8 @@ def _build_ai_insights_payload(user_lat: float, user_lon: float) -> dict[str, An
 
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "query": query_text,
+        "category": category_guess,
         "trending_products": trending_products,
         "biggest_price_drops": [],
         "best_deals_today": [],
@@ -1528,11 +1879,12 @@ def api_route():
     start_lon = _safe_float(data.get("start_lon") or data.get("user_lon"))
     end_lat = _safe_float(data.get("end_lat") or data.get("store_lat") or data.get("lat"))
     end_lon = _safe_float(data.get("end_lon") or data.get("store_lon") or data.get("lon"))
+    alternatives = _safe_int(data.get("alternatives"), 3)
 
     if start_lat is None or start_lon is None or end_lat is None or end_lon is None:
         return jsonify({"error": "start_lat, start_lon, end_lat, end_lon are required"}), 400
 
-    route = _get_route_data(start_lat, start_lon, end_lat, end_lon)
+    route = _get_route_data(start_lat, start_lon, end_lat, end_lon, alternatives=alternatives)
     if not route:
         return jsonify({"error": "Route unavailable. Try again or check routing config."}), 502
     return jsonify(route)
@@ -1729,11 +2081,22 @@ def api_location_route():
 def api_products(category: str = "electronics"):
     pages = max(1, _safe_int(request.args.get("pages"), 2))
     try:
-        products = _get_products("electronics", pages)
+        category_key = (category or "electronics").strip().lower()
+        limit = max(1, min(_safe_int(request.args.get("limit"), 90), 250))
+        user_lat = _safe_float(request.args.get("user_lat") or request.args.get("lat")) or _DEFAULT_INSIGHTS_LAT
+        user_lon = _safe_float(request.args.get("user_lon") or request.args.get("lon")) or _DEFAULT_INSIGHTS_LON
+
+        products = _get_products(category_key, pages)
+        if category_key != "electronics":
+            products = _filter_products_by_category(products, category_key)
+
+        ranked = _rank_products(products, "", {"category": category_key})
+        ranked = ranked[:limit]
+        enriched = [_enrich_display_product(p, user_lat, user_lon) for p in ranked]
         return jsonify({
-            "category": "electronics",
-            "count":    len(products),
-            "products": products,   # Return ALL products, no cap
+            "category": category_key,
+            "count": len(enriched),
+            "products": enriched,
         })
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
@@ -2143,7 +2506,7 @@ def api_intelligence():
             else:
                 no_match = True
 
-        search_results = list(products)[:400]
+        search_results = [_enrich_display_product(p, user_lat, user_lon) for p in list(products)[:400]]
 
         ranked = rank_branches(
             user_lat,
@@ -2253,6 +2616,13 @@ def api_ai_chat():
         payload_context = str(data.get("context") or "").strip()
         if payload_context:
             context_hint = payload_context
+        # Auto-fallback: if the chat query is vague, use the recommended product context.
+        used_context_fallback = False
+        if _is_vague_chat_query(user_query):
+            context_product = _extract_recommended_product_from_context(context_hint)
+            if context_product:
+                user_query = context_product
+                used_context_fallback = True
 
         # 1) Parse query using semantic_search_service.
         semantic_filters = parse_user_query(user_query)
@@ -2262,7 +2632,7 @@ def api_ai_chat():
                 semantic_filters["category"] = category
             if budget_value is None:
                 parsed_budget = _safe_float(semantic_filters.get("budget"))
-                if parsed_budget is not None and parsed_budget > 0:
+                if not used_context_fallback and parsed_budget is not None and parsed_budget > 0:
                     budget_value = parsed_budget
 
         matched_brands = _extract_brand_matches(user_query)
@@ -2404,6 +2774,7 @@ def api_ai_chat():
             or str(intelligence.get("summary") or "").strip()
         )
         suggestions = _build_search_suggestions(user_query, category_guess)
+        intent_override = _build_intent_response(_chat_intent(raw_query), recommendation, intelligence)
         ai_message = _generate_chat_ai_response(
             user_query=user_query,
             context_hint=context_hint,
@@ -2414,7 +2785,10 @@ def api_ai_chat():
             no_match=no_match,
             chat_history=chat_history,
         )
-        message = ai_message or _compose_chat_message(
+        message = (
+            intent_override
+            or ai_message
+            or _compose_chat_message(
             user_query=user_query,
             recommended_product=recommended_product,
             alternatives=alternatives,
@@ -2423,7 +2797,7 @@ def api_ai_chat():
             scope=_search_scope_message(),
             no_match=no_match,
             intent_search=intent_search,
-        )
+        ))
 
         # 5) Return conversational answer.
         response = {

@@ -197,6 +197,7 @@ export async function getRoute(payload) {
             end,
             apiKey: maptilerKey,
             profile,
+            alternatives: payload?.alternatives,
           });
         }
         throw new Error("Missing coordinates for routing.");
@@ -214,7 +215,7 @@ export async function getRoute(payload) {
             Number.isFinite(end.lat) &&
             Number.isFinite(end.lon)
           ) {
-            return await fetchRouteFromOsrm({ start, end, profile });
+            return await fetchRouteFromOsrm({ start, end, profile, alternatives: payload?.alternatives });
           }
         } catch (osrmError) {
           throw new Error(osrmError?.message || fallbackError?.message || message);
@@ -236,7 +237,7 @@ export async function getRoute(payload) {
           Number.isFinite(end.lat) &&
           Number.isFinite(end.lon)
         ) {
-          return await fetchRouteFromOsrm({ start, end, profile });
+          return await fetchRouteFromOsrm({ start, end, profile, alternatives: payload?.alternatives });
         }
       } catch (osrmError) {
         throw new Error(osrmError?.message || "Route service unreachable. Start the backend and try again.");

@@ -20,6 +20,7 @@ export default function LocationMap({
   const userMarkerRef = useRef(null);
   const [mapReady, setMapReady] = useState(false);
   const [activeStore, setActiveStore] = useState(null);
+  const routeActive = Boolean(route?.geometry?.coordinates?.length);
 
   const center = useMemo(() => {
     if (focus && Number.isFinite(Number(focus.lat)) && Number.isFinite(Number(focus.lon))) {
@@ -71,7 +72,11 @@ export default function LocationMap({
     storeMarkersRef.current.forEach((marker) => marker.remove());
     storeMarkersRef.current = [];
 
-    branches.forEach((store) => {
+    const markerTargets = routeActive
+      ? (focus && Number.isFinite(Number(focus.lat)) && Number.isFinite(Number(focus.lon)) ? [focus] : [])
+      : branches;
+
+    markerTargets.forEach((store) => {
       if (!Number.isFinite(Number(store.lat)) || !Number.isFinite(Number(store.lon))) return;
       const markerEl = document.createElement("div");
       markerEl.className = [
@@ -80,7 +85,7 @@ export default function LocationMap({
         "rounded-full",
         "border-2",
         "border-white",
-        store.isFocus ? "bg-emerald-400" : "bg-cyan-400",
+        store.isFocus || routeActive ? "bg-emerald-400" : "bg-cyan-400",
         "shadow-[0_0_12px_rgba(34,211,238,0.6)]",
       ].join(" ");
       markerEl.addEventListener("mouseenter", () => setActiveStore(store));
@@ -94,7 +99,7 @@ export default function LocationMap({
         .addTo(mapRef.current);
       storeMarkersRef.current.push(marker);
     });
-  }, [mapReady, branches, onSelectStore]);
+  }, [mapReady, branches, onSelectStore, focus, routeActive]);
 
   useEffect(() => {
     if (!mapReady || !mapRef.current) return;
@@ -155,9 +160,9 @@ export default function LocationMap({
 
       <div className="relative h-[320px] overflow-hidden rounded-xl border border-white/12">
         <div ref={mapContainerRef} className="h-full w-full" />
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-transparent via-[#091122]/25 to-[#091122]/45" />
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-transparent via-[#091122]/10 to-[#091122]/25" />
 
-        {activeStore && (
+        {!routeActive && activeStore && (
           <div className="glass-card absolute bottom-3 left-3 right-3 z-20 rounded-xl border border-white/15 p-3">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">

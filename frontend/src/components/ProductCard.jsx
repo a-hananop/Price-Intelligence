@@ -43,7 +43,7 @@ function formatDuration(value) {
   return `${total}m`;
 }
 
-export default function ProductCard({ item, index = 0, isBest = false, onShowMap }) {
+export default function ProductCard({ item, index = 0, isBest = false, onShowMap, onSelect }) {
   const [tilt, setTilt] = useState({ rotateX: 0, rotateY: 0 });
 
   const normalized = useMemo(() => {
@@ -79,8 +79,11 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
   const availabilityLabel = useMemo(() => {
     const type = String(normalized.branchType || "").toLowerCase();
     if (type === "online") return "Delivery Available";
-    if (normalized.deliveryFee > 0) return "Physical + Delivery Available";
-    if (type) return `${type} only`;
+    if (type) {
+      if (normalized.deliveryFee > 0) return "Physical + Delivery Available";
+      return `${type} only`;
+    }
+    if (normalized.deliveryFee > 0) return "Delivery Available";
     return "";
   }, [normalized.branchType, normalized.deliveryFee]);
 
@@ -109,6 +112,8 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
     });
   }
 
+  const isSelectable = typeof onSelect === "function";
+
   return (
     <motion.article
       variants={cardMotion}
@@ -124,9 +129,20 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
         transformPerspective: 1000,
         transformStyle: "preserve-3d",
       }}
+      role={isSelectable ? "button" : undefined}
+      tabIndex={isSelectable ? 0 : undefined}
+      onClick={() => onSelect?.(item)}
+      onKeyDown={(event) => {
+        if (!isSelectable) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onSelect?.(item);
+        }
+      }}
       className={clsx(
         "group glass-card relative overflow-hidden rounded-2xl border border-white/15 p-4 transition-all duration-300 sm:p-5",
         isBest && "neo-glow border-indigo-400/60",
+        isSelectable && "cursor-pointer",
       )}
     >
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-indigo-500/12 via-transparent to-cyan-500/12 opacity-0 transition-opacity duration-300 group-hover:opacity-100" />
@@ -216,7 +232,10 @@ export default function ProductCard({ item, index = 0, isBest = false, onShowMap
             <div className="mt-3 flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => onShowMap?.(normalized)}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onShowMap?.(normalized);
+                }}
                 className="rounded-lg border border-white/15 bg-white/5 px-3 py-1 text-xs font-semibold text-white hover:bg-white/10"
               >
                 Show on Map

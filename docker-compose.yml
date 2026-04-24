@@ -30,6 +30,7 @@ services:
     environment:
       STORAGE_BACKEND: postgres
       POSTGRES_DSN: postgresql://postgres:postgres@postgres:5432/price_intelligence
+      CRAWLER_DAILY_INTERVAL_SECONDS: 86400
     depends_on:
       - postgres
     command: python run_crawler.py
